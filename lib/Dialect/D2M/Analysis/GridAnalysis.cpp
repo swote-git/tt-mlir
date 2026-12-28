@@ -516,29 +516,30 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
       genericOp.getInputsAndOutputs().size());
   llvm::DenseMap<unsigned, LoopDimPin> loopDimPins;
   llvm::DenseSet<unsigned> conflictingLoopDims;
-  for (auto [operandIdx, operand] :
-       llvm::enumerate(genericOp.getInputsAndOutputs())) {
-    RankedTensorType pinnedType = pinnedProducerType(operand);
-    if (!pinnedType) {
-      continue;
-    }
-    auto layout = mlir::cast<ttcore::MetalLayoutAttr>(pinnedType.getEncoding());
+  // Records the padding of the loop dims `type` (read through `map`) holds.
+  // Returns false for a type that cannot pin (rank 1: placed as one row of a
+  // 2D tile plane, with no logical dim per grid dim). With `onlyNewDims`, dims
+  // that already have a pin keep it.
+  auto recordPins = [&](RankedTensorType type, AffineMap map,
+                        bool onlyNewDims) {
+    auto layout = mlir::cast<ttcore::MetalLayoutAttr>(type.getEncoding());
     ArrayRef<int64_t> logicalShape = layout.getLogicalShape();
     llvm::SmallVector<int64_t> intervals = layout.getNormalizedIntervals();
-    auto tileType = mlir::cast<ttcore::TileType>(pinnedType.getElementType());
+    auto tileType = mlir::cast<ttcore::TileType>(type.getElementType());
     llvm::SmallVector<int64_t> physShape =
         layout.getPhysicalShape(tileType.getShape());
-    AffineMap map = indexingMaps[operandIdx];
-    // Rank-1 tensors are placed as one row of a 2D tile plane, which has no
-    // logical dim per grid dim; leave them unpinned.
     if (logicalShape.size() < 2 || physShape.size() * 2 != intervals.size() ||
         map.getNumResults() != physShape.size()) {
-      continue;
+      return false;
     }
-    pinnedTypes[operandIdx] = pinnedType;
     for (auto [gridDim, expr] : llvm::enumerate(map.getResults())) {
       auto dimExpr = mlir::dyn_cast<AffineDimExpr>(expr);
       if (!dimExpr) {
+        continue;
+      }
+      unsigned loopDim = dimExpr.getPosition();
+      if (onlyNewDims && (loopDimPins.contains(loopDim) ||
+                          conflictingLoopDims.contains(loopDim))) {
         continue;
       }
       LoopDimPin pin;
@@ -548,10 +549,19 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
         pin.alignments.push_back(layout.getDimAlignments()[dim]);
       }
       pin.physicalExtent = physShape[gridDim];
-      auto [it, inserted] = loopDimPins.try_emplace(dimExpr.getPosition(), pin);
+      auto [it, inserted] = loopDimPins.try_emplace(loopDim, pin);
       if (!inserted && !(it->second == pin)) {
-        conflictingLoopDims.insert(dimExpr.getPosition());
+        conflictingLoopDims.insert(loopDim);
       }
+    }
+    return true;
+  };
+  for (auto [operandIdx, operand] :
+       llvm::enumerate(genericOp.getInputsAndOutputs())) {
+    RankedTensorType pinnedType = pinnedProducerType(operand);
+    if (pinnedType && recordPins(pinnedType, indexingMaps[operandIdx],
+                                 /*onlyNewDims=*/false)) {
+      pinnedTypes[operandIdx] = pinnedType;
     }
   }
   // Two producers that pad a loop dim differently cannot both be matched; keep
@@ -560,11 +570,14 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
     loopDimPins.erase(loopDim);
   }
 
-  // Alignment overrides of an operand that shares pinned loop dims (see
-  // OperandGridInfo::dimAlignmentOverrides), or empty.
+  // Alignment overrides of an operand (see
+  // OperandGridInfo::dimAlignmentOverrides), or empty: pinned loop dims take
+  // the pin's padding, and dims a reduction reads (reducedGridDims) only
+  // their tile padding.
+  unsigned outputBegin = genericOp.getOutputs().getBeginOperandIndex();
   auto alignmentOverridesFor = [&](unsigned operandIdx,
                                    Value operand) -> SmallVector<int64_t> {
-    if (loopDimPins.empty() || pinnedTypes[operandIdx]) {
+    if (ttnnMode || pinnedTypes[operandIdx]) {
       return {};
     }
     auto type = mlir::cast<RankedTensorType>(operand.getType());
@@ -577,6 +590,28 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
     }
     SmallVector<int64_t> overrides(logicalShape.size(), 0);
     bool any = false;
+    // The value a reduction may read: the operand for an input, the result
+    // for an output.
+    Value value = operandIdx < outputBegin
+                      ? operand
+                      : genericOp->getResult(operandIdx - outputBegin);
+    auto reduced = reducedGridDims.find(value);
+    if (reduced != reducedGridDims.end() &&
+        reduced->second.size() == map.getNumResults()) {
+      llvm::SmallVector<int64_t> tileAlignments =
+          ttcore::MetalLayoutAttr::computeTileAlignments(logicalShape,
+                                                         intervals);
+      for (auto [gridDim, isReduced] : llvm::enumerate(reduced->second)) {
+        if (!isReduced) {
+          continue;
+        }
+        for (int64_t dim = intervals[gridDim * 2];
+             dim < intervals[gridDim * 2 + 1]; ++dim) {
+          overrides[dim] = tileAlignments[dim];
+        }
+        any = true;
+      }
+    }
     for (auto [gridDim, expr] : llvm::enumerate(map.getResults())) {
       auto dimExpr = mlir::dyn_cast<AffineDimExpr>(expr);
       if (!dimExpr) {
@@ -601,6 +636,33 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
     }
     return any ? overrides : SmallVector<int64_t>{};
   };
+
+  // The generic's grid follows its first output, so every input must pad the
+  // output's parallel loop dims as the output does. An input padded for its
+  // own grid choice may not divide by the generic's grid (a 384-row matmul
+  // input kept at 12 tiles while the output pads M to 20 tiles for 10 grid
+  // rows). Dims a producer already pins keep that pin.
+  if (!ttnnMode && !genericOp.getOutputs().empty()) {
+    unsigned outputIdx = genericOp.getOutputs().getBeginOperandIndex();
+    Value output = genericOp.getInputsAndOutputs()[outputIdx];
+    auto outputType = mlir::cast<RankedTensorType>(output.getType());
+    auto outputLayout =
+        mlir::cast<ttcore::MetalLayoutAttr>(outputType.getEncoding());
+    if (!pinnedTypes[outputIdx] &&
+        mlir::isa<ttcore::TileType>(outputType.getElementType()) &&
+        outputLayout.getLogicalShape().size() >= 2 &&
+        !isTTNNOperand(output)) {
+      ArrayRef<int64_t> targetGrid = perOperandTargetGrids[outputIdx];
+      SmallVector<int64_t> overrides = alignmentOverridesFor(outputIdx, output);
+      llvm::SmallVector<int64_t> physShape =
+          utils::computePhysicalShape(output, targetGrid, ttnnMode, overrides);
+      RankedTensorType finalType = utils::tensorWithOptimalGrid(
+          outputType, ttnnMode,
+          utils::computeOptimalGrid(outputType, physShape, targetGrid),
+          /*paddingTileShape=*/{}, overrides);
+      recordPins(finalType, indexingMaps[outputIdx], /*onlyNewDims=*/true);
+    }
+  }
 
   llvm::SmallVector<llvm::SmallVector<int64_t>> optimalOperandGrids;
   llvm::SmallVector<llvm::SmallVector<int64_t>> physicalShapes;
@@ -765,6 +827,37 @@ EffectiveTargetGridRange getTargetGridRange(GenericOp genericOp,
 GridAnalysis::GridAnalysis(Operation *moduleOp,
                            ArrayRef<int64_t> deviceGridShape, bool ttnnMode)
     : deviceGridShape(deviceGridShape), ttnnMode(ttnnMode) {
+  // A reduction reads every element of the dims it reduces, grid padding
+  // included, and nothing masks that padding (masks cover only the tile
+  // padding TTIRToD2M sees). Zero padding happens to be harmless for a sum,
+  // not for a max or for a softmax's exp before its sum (softmax over 384
+  // columns padded to 704 for 11 grid columns). Record, per value a
+  // reduction reads, the grid dims it reduces, so that neither that operand
+  // nor the generic producing it pads them for the grid.
+  moduleOp->walk([&](GenericOp genericOp) {
+    if (genericOp.isExplicitDatamovementForm() ||
+        genericOp->hasAttr("d2m.skip_grid_selection")) {
+      return;
+    }
+    SmallVector<ttcore::IteratorType> iterators =
+        genericOp.getIteratorTypesValue();
+    if (!llvm::is_contained(iterators, ttcore::IteratorType::Reduction)) {
+      return;
+    }
+    for (OpOperand &operand : genericOp.getInputsMutable()) {
+      AffineMap map = genericOp.getIndexingMap(operand.getOperandNumber());
+      SmallVector<bool> &dims = reducedGridDims[operand.get()];
+      dims.resize(std::max<size_t>(dims.size(), map.getNumResults()), false);
+      for (auto [gridDim, expr] : llvm::enumerate(map.getResults())) {
+        auto dimExpr = mlir::dyn_cast<AffineDimExpr>(expr);
+        if (dimExpr && iterators[dimExpr.getPosition()] ==
+                           ttcore::IteratorType::Reduction) {
+          dims[gridDim] = true;
+        }
+      }
+    }
+  });
+
   moduleOp->walk([&](GenericOp genericOp) {
     // Skip explicit datamovement form — users manage grids manually.
     if (genericOp.isExplicitDatamovementForm()) {

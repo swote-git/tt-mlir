@@ -150,6 +150,9 @@ private:
 
   llvm::DenseMap<Operation *, std::unique_ptr<GenericGridAnalysisResult>>
       results;
+  /// Per value a reduction reads: which of its grid dims are reduced. Those
+  /// dims get no grid padding (see the GridAnalysis constructor).
+  llvm::DenseMap<Value, llvm::SmallVector<bool>> reducedGridDims;
   llvm::SmallVector<int64_t> deviceGridShape;
   bool ttnnMode;
 };
