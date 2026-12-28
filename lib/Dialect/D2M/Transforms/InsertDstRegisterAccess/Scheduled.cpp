@@ -331,8 +331,18 @@ struct D2MInsertDstRegisterAccessScheduledRewriter final
             disableL1Acc || !hasTileMatmul(loopOp) ||
             !allTileMatmulOutputsSupportPackerL1Acc(loopOp);
 
-        auto [copyInfos, dstIntermediates] =
-            collectDstAccessesScheduled(gOp, *loopRegion, loopOp, dstCapacity);
+        // Each slice spans the tiles of the compute loops inside the root
+        // (buildLinearizedDstAccess), so DST holds dstCapacity / volume of
+        // them; running out asserts instead of writing past DST.
+        int64_t sliceVolume = 1;
+        loopRegion->walk([&](OperandLoadStoreRegisterOpInterface computeOp) {
+          sliceVolume = std::max(sliceVolume,
+                                 getDstSliceVolume(computeOp, loopOp));
+        });
+        const unsigned sliceCapacity = static_cast<unsigned>(std::max<int64_t>(
+            1, static_cast<int64_t>(dstCapacity) / sliceVolume));
+        auto [copyInfos, dstIntermediates] = collectDstAccessesScheduled(
+            gOp, *loopRegion, loopOp, sliceCapacity);
 
         modified |= insertDstRegisterAccessFinalize(
             rewriter, gOp, *loopRegion, dstCapacity, loopOp, disablePackerL1Acc,
