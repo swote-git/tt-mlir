@@ -39,6 +39,19 @@ using namespace detail;
 // scratch via `allocateScratch()`.
 // ---------------------------------------------------------------------------
 
+static bool isCBLoad(Value value) {
+  auto load = value.getDefiningOp<affine::AffineLoadOp>();
+  return load &&
+         ttcore::getMemorySpace(load.getMemRef()) !=
+             ttcore::MemorySpace::RegisterDst;
+}
+
+static bool isCBStore(Operation *op) {
+  auto store = mlir::dyn_cast<affine::AffineStoreOp>(op);
+  return store && ttcore::getMemorySpace(store.getMemRef()) !=
+                      ttcore::MemorySpace::RegisterDst;
+}
+
 // With `overflowed` set, running out of DST slices is reported there instead of
 // asserting (the collection is then unusable).
 static DstAccessCollection
@@ -279,6 +292,24 @@ collectDstAccesses(GenericOp gOp, Region &region,
                          outermostInnerComputeLoop);
     }
   });
+
+  // A tile stored straight from its CB load, with no compute op in between
+  // (LinalgToD2M's broadcasts), is copied through DST as well.
+  region.walk([&](affine::AffineStoreOp store) {
+    if (!isCBStore(store) || !isCBLoad(store.getValue()) ||
+        !mlir::isa<ttcore::TileType>(store.getValue().getType()) ||
+        !store.getValue().hasOneUse()) {
+      return;
+    }
+    int dstSlice = static_cast<int>(dstAllocator.allocateInput());
+    collectDstLoadWithAccumAnalysis(
+        store.getValue().getDefiningOp<affine::AffineLoadOp>(),
+        /*operandIdx=*/0, /*carriedOutputRegions=*/{},
+        /*accumOperandIndices=*/{}, copyInfos, dstSlice,
+        outermostInnerComputeLoop, /*noAccumGuard=*/true);
+    collectDstStoreAccess(store, copyInfos, dstSlice,
+                          outermostInnerComputeLoop);
+  });
   if (overflowed) {
     *overflowed = dstAllocator.overflowed();
   }
@@ -298,19 +329,6 @@ collectDstAccesses(GenericOp gOp, Region &region,
 // has run. Results stored to CBs keep their slices: the store nest runs after
 // the loop.
 // ---------------------------------------------------------------------------
-
-static bool isCBLoad(Value value) {
-  auto load = value.getDefiningOp<affine::AffineLoadOp>();
-  return load &&
-         ttcore::getMemorySpace(load.getMemRef()) !=
-             ttcore::MemorySpace::RegisterDst;
-}
-
-static bool isCBStore(Operation *op) {
-  auto store = mlir::dyn_cast<affine::AffineStoreOp>(op);
-  return store && ttcore::getMemorySpace(store.getMemRef()) !=
-                      ttcore::MemorySpace::RegisterDst;
-}
 
 // Whether collectDstAccessesInline supports the compute loop `region`.
 static bool canInlineDstLoads(GenericOp gOp, Region &region) {
@@ -546,7 +564,22 @@ struct D2MInsertDstRegisterAccessUnscheduledRewriter final
         return failure();
       }
 
-      Type largestDstType = utils::getRegionLargestDstElemType(*genericRegion);
+      // A region of plain tile copies has no compute op to take the DST type
+      // from; use the copied tiles' element type.
+      Type largestDstType =
+          utils::getRegionLargestDstElemTypeOrNull(*genericRegion);
+      if (!largestDstType) {
+        genericRegion->walk([&](affine::AffineStoreOp store) {
+          if (auto tile = mlir::dyn_cast<ttcore::TileType>(
+                  store.getValue().getType());
+              tile && isCBStore(store) && isCBLoad(store.getValue())) {
+            largestDstType = tile.getElementType();
+          }
+        });
+      }
+      if (!largestDstType) {
+        return failure();
+      }
       const unsigned dstCapacity =
           ttcore::getOpChipDescAttr(gOp).getDstLogicalSizeTiles(
               largestDstType, false, maxDstPhysicalSizeTiles);
@@ -589,16 +622,27 @@ struct D2MInsertDstRegisterAccessUnscheduledRewriter final
             disableL1Acc || !hasTileMatmul(loopOp) ||
             !allTileMatmulOutputsSupportPackerL1Acc(loopOp);
 
+        // Each slice spans the tiles of the compute loops inside the root
+        // (buildLinearizedDstAccess), so DST holds dstCapacity / volume of
+        // them.
+        int64_t sliceVolume = 1;
+        loopRegion->walk([&](OperandLoadStoreRegisterOpInterface computeOp) {
+          sliceVolume = std::max(sliceVolume,
+                                 getDstSliceVolume(computeOp, loopOp));
+        });
+        const unsigned sliceCapacity = static_cast<unsigned>(std::max<int64_t>(
+            1, static_cast<int64_t>(dstCapacity) / sliceVolume));
+
         // Probe the copy-in nest first; fall back to inline loads when its
         // operands do not fit in DST.
         bool overflowed = false;
         DstAccessCollection collection = collectDstAccesses(
-            gOp, *loopRegion, loopOp, dstCapacity,
+            gOp, *loopRegion, loopOp, sliceCapacity,
             canInlineDstLoads(gOp, *loopRegion) ? &overflowed : nullptr);
         if (overflowed) {
           sinkDstOperandLoads(*loopRegion);
           collection =
-              collectDstAccessesInline(*loopRegion, loopOp, dstCapacity);
+              collectDstAccessesInline(*loopRegion, loopOp, sliceCapacity);
           modified |= insertDstRegisterAccessFinalize(
               rewriter, gOp, *loopRegion, dstCapacity, loopOp,
               disablePackerL1Acc, collection.copyInfos,

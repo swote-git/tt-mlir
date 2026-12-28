@@ -548,6 +548,19 @@ static SmallVector<Value> getGuardLoopIVs(Operation *loadOrStore,
   return guardIVs;
 }
 
+int64_t getDstSliceVolume(Operation *op, Operation *linalgRoot) {
+  int64_t volume = 1;
+  for (affine::AffineForOp loop :
+       collectEnclosingAffineLoopsForDstAccess(op, linalgRoot)) {
+    std::optional<int64_t> tripCount = tryGetConstantAffineTripCount(loop);
+    if (!tripCount) {
+      return 1;
+    }
+    volume *= *tripCount;
+  }
+  return volume;
+}
+
 bool hasTileMatmul(Operation *op) {
   return op->walk([](d2m::TileMatmulOp) { return WalkResult::interrupt(); })
       .wasInterrupted();

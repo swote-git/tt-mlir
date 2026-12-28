@@ -194,6 +194,12 @@ SmallVector<Value> collectAncestorLoopIVs(Operation *op);
 
 bool hasTileMatmul(Operation *op);
 
+// Tiles each DST slice spans for accesses inside `linalgRoot`: the product of
+// the trip counts of the affine loops enclosing `op` up to the root, as
+// buildLinearizedDstAccess lays them out (slice * volume + linearized IVs). 1
+// when a loop is not constant-bounded.
+int64_t getDstSliceVolume(Operation *op, Operation *linalgRoot);
+
 // True iff `op` is any tile-level reduction op (FPU or SFPU variant).
 bool isTileReductionOp(Operation *op);
 
