@@ -66,6 +66,13 @@ public:
   // padding is sufficient.
   llvm::SmallVector<int64_t> paddingTileShape;
 
+  // Set only when the operand shares a loop dim with an operand produced by
+  // another generic. That producer's layout is fixed before this generic is
+  // rewritten, so this operand must pad the shared dims the same way. One entry
+  // per logical dim; a nonzero entry replaces the alignment grid selection
+  // would compute for that dim.
+  llvm::SmallVector<int64_t> dimAlignmentOverrides;
+
   // Set only when the operand is a ViewLayoutOp whose input is a ToLayoutOp
   // that should have its grid optimized independently. Carries the optimal
   // grid for that upstream ToLayoutOp's own tensor shape. Empty otherwise.
@@ -126,6 +133,11 @@ private:
   GenericGridAnalysisResult
   analyzeGenericOp(GenericOp genericOp,
                    const EffectiveTargetGridRange &effectiveTargetGridRange);
+
+  /// The type an operand produced by another generic will have once grid
+  /// selection rewrites that producer, or null when the producer is not
+  /// rewritten (not analyzed, output not a d2m.empty, TTNN, row-major).
+  RankedTensorType pinnedProducerType(Value operand) const;
 
   /// Normalize operand grids within a generic to ensure consistency across
   /// operands sharing loop dimensions. Physical shapes are required to ensure

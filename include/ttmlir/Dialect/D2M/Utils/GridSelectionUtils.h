@@ -73,23 +73,35 @@ llvm::SmallVector<int64_t> computeOptimalGrid(mlir::RankedTensorType tensorType,
 // Compute physical shape for a MetalLayoutAttr. In TTNN mode, returns the raw
 // physical shape without alignment adjustments. Otherwise, computes grid-aware
 // dimension alignments and derives the physical shape (always tile-aligned).
-llvm::SmallVector<int64_t> computePhysicalShape(mlir::Value operand,
-                                                ArrayRef<int64_t> targetGrid,
-                                                bool ttnnMode);
+// A nonzero entry of `dimAlignmentOverrides` (one per logical dim, or empty)
+// replaces the computed alignment of that logical dim.
+llvm::SmallVector<int64_t>
+computePhysicalShape(mlir::Value operand, ArrayRef<int64_t> targetGrid,
+                     bool ttnnMode,
+                     ArrayRef<int64_t> dimAlignmentOverrides = {});
+
+// Replace the alignments that have a nonzero entry in `dimAlignmentOverrides`
+// (one entry per logical dim, or empty for none).
+void applyDimAlignmentOverrides(llvm::SmallVectorImpl<int64_t> &alignments,
+                                ArrayRef<int64_t> dimAlignmentOverrides);
 
 // Create a new MetalLayoutAttr with grid-aware dimension alignments for the
 // given selected grid. The tile shape is empty for row-major tensors.
-ttcore::MetalLayoutAttr layoutWithOptimalGrid(ttcore::MetalLayoutAttr oldLayout,
-                                              ArrayRef<int64_t> selectedGrid,
-                                              bool ttnnMode,
-                                              ArrayRef<int64_t> tileShape);
+// `dimAlignmentOverrides` is as for computePhysicalShape (ignored in TTNN
+// mode).
+ttcore::MetalLayoutAttr
+layoutWithOptimalGrid(ttcore::MetalLayoutAttr oldLayout,
+                      ArrayRef<int64_t> selectedGrid, bool ttnnMode,
+                      ArrayRef<int64_t> tileShape,
+                      ArrayRef<int64_t> dimAlignmentOverrides = {});
 
 // Create a new RankedTensorType with the given optimal grid, recomputing the
 // device shape and layout accordingly.
 mlir::RankedTensorType
 tensorWithOptimalGrid(mlir::RankedTensorType oldTensor, bool ttnnMode,
                       ArrayRef<int64_t> optimalGrid,
-                      ArrayRef<int64_t> paddingTileShape = {});
+                      ArrayRef<int64_t> paddingTileShape = {},
+                      ArrayRef<int64_t> dimAlignmentOverrides = {});
 
 } // namespace utils
 } // namespace mlir::tt::d2m

@@ -13,6 +13,7 @@
 #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
 
 #include "mlir/IR/BuiltinOps.h"
+#include "llvm/ADT/DenseSet.h"
 
 #include <algorithm>
 
@@ -371,6 +372,66 @@ computeCompositeInputGridInfos(d2m::CompositeViewOp compositeView,
   return inputInfos;
 }
 
+RankedTensorType GridAnalysis::pinnedProducerType(Value operand) const {
+  if (ttnnMode) {
+    return {};
+  }
+  auto result = mlir::dyn_cast<OpResult>(operand);
+  if (!result) {
+    return {};
+  }
+  auto producer = mlir::dyn_cast<GenericOp>(result.getOwner());
+  if (!producer) {
+    return {};
+  }
+  auto it = results.find(producer.getOperation());
+  if (it == results.end()) {
+    return {};
+  }
+  unsigned resultIndex = result.getResultNumber();
+  if (resultIndex >= producer.getOutputs().size()) {
+    return {};
+  }
+  unsigned outputIndex =
+      producer.getOutputs().getBeginOperandIndex() + resultIndex;
+  if (outputIndex >= it->second->operandInfos.size()) {
+    return {};
+  }
+  // Only a d2m.empty output is rewritten by applyEmptyOpUpdate; other outputs
+  // keep their type and need no pin.
+  Value output = producer.getOutputs()[resultIndex];
+  if (!output.getDefiningOp<EmptyOp>() || isTTNNOperand(output)) {
+    return {};
+  }
+  auto type = mlir::cast<RankedTensorType>(operand.getType());
+  if (!mlir::isa<ttcore::TileType>(type.getElementType()) ||
+      !mlir::isa<ttcore::MetalLayoutAttr>(type.getEncoding())) {
+    return {};
+  }
+  const OperandGridInfo &info = it->second->operandInfos[outputIndex];
+  return utils::tensorWithOptimalGrid(type, ttnnMode, info.selectedGrid,
+                                      info.paddingTileShape,
+                                      info.dimAlignmentOverrides);
+}
+
+namespace {
+// Padding of a loop dim fixed by an operand that another generic produces.
+struct LoopDimPin {
+  // Logical dims of the pinned grid dim (one unless collapsed) and their
+  // alignments in the producer's layout.
+  SmallVector<int64_t> logicalExtents;
+  SmallVector<int64_t> alignments;
+  // Padded extent of the grid dim, in tiles.
+  int64_t physicalExtent = 0;
+
+  bool operator==(const LoopDimPin &other) const {
+    return logicalExtents == other.logicalExtents &&
+           alignments == other.alignments &&
+           physicalExtent == other.physicalExtent;
+  }
+};
+} // namespace
+
 GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
     GenericOp genericOp,
     const EffectiveTargetGridRange &effectiveTargetGridRange) {
@@ -443,6 +504,104 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
     perOperandTargetGrids.push_back(opTarget);
   }
 
+  // An operand produced by another generic keeps the layout grid selection
+  // gives that producer, which is rewritten before this generic. Analyzing the
+  // operand by its current type would pad it for this generic's grid instead,
+  // and the generic could not reblock it (e.g. a matmul result padded for a
+  // 10-wide N feeding an elementwise op that pads N for 11 grid columns).
+  // Instead, take the producer's layout as fixed and pad every operand that
+  // shares one of its loop dims the same way, so the grids chosen below all
+  // divide the fixed padded extents.
+  SmallVector<RankedTensorType> pinnedTypes(
+      genericOp.getInputsAndOutputs().size());
+  llvm::DenseMap<unsigned, LoopDimPin> loopDimPins;
+  llvm::DenseSet<unsigned> conflictingLoopDims;
+  for (auto [operandIdx, operand] :
+       llvm::enumerate(genericOp.getInputsAndOutputs())) {
+    RankedTensorType pinnedType = pinnedProducerType(operand);
+    if (!pinnedType) {
+      continue;
+    }
+    auto layout = mlir::cast<ttcore::MetalLayoutAttr>(pinnedType.getEncoding());
+    ArrayRef<int64_t> logicalShape = layout.getLogicalShape();
+    llvm::SmallVector<int64_t> intervals = layout.getNormalizedIntervals();
+    auto tileType = mlir::cast<ttcore::TileType>(pinnedType.getElementType());
+    llvm::SmallVector<int64_t> physShape =
+        layout.getPhysicalShape(tileType.getShape());
+    AffineMap map = indexingMaps[operandIdx];
+    // Rank-1 tensors are placed as one row of a 2D tile plane, which has no
+    // logical dim per grid dim; leave them unpinned.
+    if (logicalShape.size() < 2 || physShape.size() * 2 != intervals.size() ||
+        map.getNumResults() != physShape.size()) {
+      continue;
+    }
+    pinnedTypes[operandIdx] = pinnedType;
+    for (auto [gridDim, expr] : llvm::enumerate(map.getResults())) {
+      auto dimExpr = mlir::dyn_cast<AffineDimExpr>(expr);
+      if (!dimExpr) {
+        continue;
+      }
+      LoopDimPin pin;
+      for (int64_t dim = intervals[gridDim * 2];
+           dim < intervals[gridDim * 2 + 1]; ++dim) {
+        pin.logicalExtents.push_back(logicalShape[dim]);
+        pin.alignments.push_back(layout.getDimAlignments()[dim]);
+      }
+      pin.physicalExtent = physShape[gridDim];
+      auto [it, inserted] = loopDimPins.try_emplace(dimExpr.getPosition(), pin);
+      if (!inserted && !(it->second == pin)) {
+        conflictingLoopDims.insert(dimExpr.getPosition());
+      }
+    }
+  }
+  // Two producers that pad a loop dim differently cannot both be matched; keep
+  // the old behavior for that dim.
+  for (unsigned loopDim : conflictingLoopDims) {
+    loopDimPins.erase(loopDim);
+  }
+
+  // Alignment overrides of an operand that shares pinned loop dims (see
+  // OperandGridInfo::dimAlignmentOverrides), or empty.
+  auto alignmentOverridesFor = [&](unsigned operandIdx,
+                                   Value operand) -> SmallVector<int64_t> {
+    if (loopDimPins.empty() || pinnedTypes[operandIdx]) {
+      return {};
+    }
+    auto type = mlir::cast<RankedTensorType>(operand.getType());
+    auto layout = mlir::cast<ttcore::MetalLayoutAttr>(type.getEncoding());
+    ArrayRef<int64_t> logicalShape = layout.getLogicalShape();
+    llvm::SmallVector<int64_t> intervals = layout.getNormalizedIntervals();
+    AffineMap map = indexingMaps[operandIdx];
+    if (logicalShape.size() < 2 || map.getNumResults() * 2 != intervals.size()) {
+      return {};
+    }
+    SmallVector<int64_t> overrides(logicalShape.size(), 0);
+    bool any = false;
+    for (auto [gridDim, expr] : llvm::enumerate(map.getResults())) {
+      auto dimExpr = mlir::dyn_cast<AffineDimExpr>(expr);
+      if (!dimExpr) {
+        continue;
+      }
+      auto it = loopDimPins.find(dimExpr.getPosition());
+      if (it == loopDimPins.end()) {
+        continue;
+      }
+      const LoopDimPin &pin = it->second;
+      int64_t begin = intervals[gridDim * 2];
+      int64_t end = intervals[gridDim * 2 + 1];
+      if (end - begin != static_cast<int64_t>(pin.logicalExtents.size()) ||
+          !llvm::equal(logicalShape.slice(begin, end - begin),
+                       pin.logicalExtents)) {
+        continue;
+      }
+      for (int64_t dim = begin; dim < end; ++dim) {
+        overrides[dim] = pin.alignments[dim - begin];
+      }
+      any = true;
+    }
+    return any ? overrides : SmallVector<int64_t>{};
+  };
+
   llvm::SmallVector<llvm::SmallVector<int64_t>> optimalOperandGrids;
   llvm::SmallVector<llvm::SmallVector<int64_t>> physicalShapes;
 
@@ -456,8 +615,19 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
                "MetalLayoutAttr");
 
     ArrayRef<int64_t> targetGrid = perOperandTargetGrids[operandIndex];
-    llvm::SmallVector<int64_t> physShape =
-        utils::computePhysicalShape(operand, targetGrid, ttnnMode);
+    SmallVector<int64_t> dimAlignmentOverrides =
+        alignmentOverridesFor(operandIndex, operand);
+    llvm::SmallVector<int64_t> physShape;
+    if (RankedTensorType pinnedType = pinnedTypes[operandIndex]) {
+      auto pinnedLayout =
+          mlir::cast<ttcore::MetalLayoutAttr>(pinnedType.getEncoding());
+      physShape = pinnedLayout.getPhysicalShape(
+          mlir::cast<ttcore::TileType>(pinnedType.getElementType())
+              .getShape());
+    } else {
+      physShape = utils::computePhysicalShape(operand, targetGrid, ttnnMode,
+                                              dimAlignmentOverrides);
+    }
     physicalShapes.push_back(physShape);
     auto optimalGrid =
         utils::computeOptimalGrid(operandType, physShape, targetGrid);
@@ -468,6 +638,7 @@ GenericGridAnalysisResult GridAnalysis::analyzeGenericOp(
     info.setOperandIndex(operandIndex);
     info.selectedGrid = optimalGrid; // Will be updated after normalization.
     info.targetGrid = perOperandTargetGrids[operandIndex];
+    info.dimAlignmentOverrides = std::move(dimAlignmentOverrides);
 
     unsigned outputBegin = genericOp.getOutputs().getBeginOperandIndex();
     if (operandIndex >= outputBegin &&

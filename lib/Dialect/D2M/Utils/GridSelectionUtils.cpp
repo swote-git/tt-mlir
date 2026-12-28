@@ -268,9 +268,25 @@ llvm::SmallVector<int64_t> computeOptimalGrid(mlir::RankedTensorType tensorType,
   return computeOptimalBlockShardedGrid(physicalShape, targetGrid);
 }
 
-llvm::SmallVector<int64_t> computePhysicalShape(mlir::Value operand,
-                                                ArrayRef<int64_t> targetGrid,
-                                                bool ttnnMode) {
+void applyDimAlignmentOverrides(llvm::SmallVectorImpl<int64_t> &alignments,
+                                ArrayRef<int64_t> dimAlignmentOverrides) {
+  if (dimAlignmentOverrides.empty()) {
+    return;
+  }
+  TT_assertv(dimAlignmentOverrides.size() == alignments.size(),
+             "{} alignment overrides for a rank {} tensor",
+             dimAlignmentOverrides.size(), alignments.size());
+  for (auto [alignment, override] :
+       llvm::zip_equal(alignments, dimAlignmentOverrides)) {
+    if (override > 0) {
+      alignment = override;
+    }
+  }
+}
+
+llvm::SmallVector<int64_t>
+computePhysicalShape(mlir::Value operand, ArrayRef<int64_t> targetGrid,
+                     bool ttnnMode, ArrayRef<int64_t> dimAlignmentOverrides) {
 
   auto tensorType = mlir::cast<mlir::RankedTensorType>(operand.getType());
   auto layout = mlir::cast<ttcore::MetalLayoutAttr>(tensorType.getEncoding());
@@ -294,6 +310,7 @@ llvm::SmallVector<int64_t> computePhysicalShape(mlir::Value operand,
       ttcore::MetalLayoutAttr::computeGridAwareDimAlignments(
           layout.getLogicalShape(), targetGrid,
           layout.getNormalizedIntervals());
+  applyDimAlignmentOverrides(alignments, dimAlignmentOverrides);
 
   auto tempLayout = ttcore::MetalLayoutAttr::get(
       operand.getContext(), layout.getLogicalShape(), layout.getMemorySpace(),
@@ -386,10 +403,11 @@ computeSelectedGridDimAlignments(ttcore::MetalLayoutAttr layout,
   return alignments;
 }
 
-ttcore::MetalLayoutAttr layoutWithOptimalGrid(ttcore::MetalLayoutAttr oldLayout,
-                                              ArrayRef<int64_t> selectedGrid,
-                                              bool ttnnMode,
-                                              ArrayRef<int64_t> tileShape) {
+ttcore::MetalLayoutAttr
+layoutWithOptimalGrid(ttcore::MetalLayoutAttr oldLayout,
+                      ArrayRef<int64_t> selectedGrid, bool ttnnMode,
+                      ArrayRef<int64_t> tileShape,
+                      ArrayRef<int64_t> dimAlignmentOverrides) {
   llvm::SmallVector<int64_t> newDimAlignments;
   if (ttnnMode) {
     // TTNN tensors use simple tile-aligned dim alignments without grid-aware
@@ -405,6 +423,7 @@ ttcore::MetalLayoutAttr layoutWithOptimalGrid(ttcore::MetalLayoutAttr oldLayout,
   } else {
     newDimAlignments =
         computeSelectedGridDimAlignments(oldLayout, selectedGrid, tileShape);
+    applyDimAlignmentOverrides(newDimAlignments, dimAlignmentOverrides);
   }
 
   return ttcore::MetalLayoutAttr::get(
@@ -416,7 +435,8 @@ ttcore::MetalLayoutAttr layoutWithOptimalGrid(ttcore::MetalLayoutAttr oldLayout,
 mlir::RankedTensorType
 tensorWithOptimalGrid(mlir::RankedTensorType oldTensor, bool ttnnMode,
                       ArrayRef<int64_t> optimalGrid,
-                      ArrayRef<int64_t> paddingTileShape) {
+                      ArrayRef<int64_t> paddingTileShape,
+                      ArrayRef<int64_t> dimAlignmentOverrides) {
   auto oldLayout = mlir::cast<ttcore::MetalLayoutAttr>(oldTensor.getEncoding());
 
   llvm::SmallVector<int64_t> tileShape;
@@ -429,8 +449,8 @@ tensorWithOptimalGrid(mlir::RankedTensorType oldTensor, bool ttnnMode,
   ArrayRef<int64_t> layoutTileShape = paddingTileShape.empty()
                                           ? ArrayRef<int64_t>(tileShape)
                                           : paddingTileShape;
-  ttcore::MetalLayoutAttr newLayout =
-      layoutWithOptimalGrid(oldLayout, optimalGrid, ttnnMode, layoutTileShape);
+  ttcore::MetalLayoutAttr newLayout = layoutWithOptimalGrid(
+      oldLayout, optimalGrid, ttnnMode, layoutTileShape, dimAlignmentOverrides);
 
   llvm::SmallVector<int64_t> deviceShape = newLayout.getDeviceShape(
       optimalGrid, llvm::ArrayRef(tileShape.data(), tileShape.size()));
