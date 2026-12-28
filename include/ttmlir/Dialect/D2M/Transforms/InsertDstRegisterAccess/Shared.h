@@ -294,6 +294,27 @@ void collectDstLoadWithAccumAnalysis(memref::LoadOp loadOp, int64_t operandIdx,
                                      Operation *outermostInnerComputeLoop,
                                      bool noAccumGuard = false);
 
+// Whether `value` is loaded from (`op` stores to) a CB rather than DST.
+bool isCBLoad(Value value);
+bool isCBStore(Operation *op);
+
+// Inline DST loads with liveness-based slices: the fallback both passes take
+// when a compute loop's operands do not fit in DST all at once.
+//
+// Whether collectDstAccessesInline supports the compute loop `region` (an
+// all-parallel body of single-result ops in one block, each CB load read once).
+bool canInlineDstLoads(GenericOp gOp, Region &region);
+// Moves each CB load that feeds a DST operand to just before its reader, where
+// its inline copy into DST is emitted.
+void sinkDstOperandLoads(Region &region);
+// Assigns `dstCapacity` slices by liveness: a CB operand takes a slice right
+// before its reader and a slice is reused once the last reader of its value
+// has run. Results stored to CBs keep their slices. Asserts when the live
+// values outgrow DST. Loads must have been sunk (sinkDstOperandLoads).
+DstAccessCollection
+collectDstAccessesInline(Region &region, Operation *outermostInnerComputeLoop,
+                         unsigned dstCapacity);
+
 void replaceLoadWithDst(PatternRewriter &rewriter, const DstAccess &access,
                         Value dst, AffineMap dstAccessMap,
                         ValueRange dstAccessIndices);

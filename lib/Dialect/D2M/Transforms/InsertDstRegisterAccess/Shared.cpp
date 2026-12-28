@@ -1887,5 +1887,208 @@ bool insertDstRegisterAccessFinalize(
   return true;
 }
 
+bool isCBLoad(Value value) {
+  auto load = value.getDefiningOp<affine::AffineLoadOp>();
+  return load &&
+         ttcore::getMemorySpace(load.getMemRef()) !=
+             ttcore::MemorySpace::RegisterDst;
+}
+
+bool isCBStore(Operation *op) {
+  auto store = mlir::dyn_cast<affine::AffineStoreOp>(op);
+  return store && ttcore::getMemorySpace(store.getMemRef()) !=
+                      ttcore::MemorySpace::RegisterDst;
+}
+
+// ---------------------------------------------------------------------------
+// Inline DST loads with liveness-based slices (fallback of both passes).
+//
+// The unscheduled pass copies every CB operand of the compute loop into DST in
+// a nest that runs before the loop, so all of them hold a slice at the same
+// time. An elementwise body with more CB operands than DST has slices cannot
+// be placed that way (a matmul's batch-norm, residual and ReLU epilogue has 10
+// against 4 f32 slices). The scheduled pass copies operands in where they are
+// loaded, but its slice allocator never frees a slice, so a long chain runs
+// out the same way (a layernorm's normalize, scale and shift needs 6 slices
+// against 4 bf16 ones of two tiles). In an all-parallel body nothing is
+// carried across iterations, so each operand can instead be copied in right
+// before the op that reads it, and a slice can be reused once the last reader
+// of its value has run. Results stored to CBs keep their slices: the store
+// nest runs after the loop.
+// ---------------------------------------------------------------------------
+
+// Whether collectDstAccessesInline supports the compute loop `region`.
+bool canInlineDstLoads(GenericOp gOp, Region &region) {
+  if (!gOp.isAllParallel()) {
+    return false;
+  }
+  Block *computeBlock = nullptr;
+  WalkResult walk =
+      region.walk([&](OperandLoadStoreRegisterOpInterface op) -> WalkResult {
+        if (op->getNumResults() != 1u || op.getDstInputSliceStride() != 1 ||
+            op.getNumDstScratchSlices() != 0 ||
+            mlir::isa<d2m::TileMatmulOp>(op) || isTileReductionOp(op)) {
+          return WalkResult::interrupt();
+        }
+        if (!computeBlock) {
+          computeBlock = op->getBlock();
+        } else if (op->getBlock() != computeBlock) {
+          return WalkResult::interrupt();
+        }
+        for (int64_t operandIdx : op.getOperandsLoadFromDstRegister()) {
+          if (op.isScalarOperand(operandIdx)) {
+            continue;
+          }
+          Value operand = op->getOperand(operandIdx);
+          if (isCBLoad(operand)) {
+            Operation *load = operand.getDefiningOp();
+            if (!load->hasOneUse() || load->getBlock() != computeBlock) {
+              return WalkResult::interrupt();
+            }
+            continue;
+          }
+          if (!operand.getDefiningOp<OperandLoadStoreRegisterOpInterface>()) {
+            return WalkResult::interrupt();
+          }
+        }
+        for (Operation *user : op->getResult(0).getUsers()) {
+          if (!user->hasTrait<D2MGenericRegionComputeOpTrait>() &&
+              !isCBStore(user)) {
+            return WalkResult::interrupt();
+          }
+        }
+        return WalkResult::advance();
+      });
+  return !walk.wasInterrupted() && computeBlock;
+}
+
+// Moves each CB load that feeds a DST operand to just before its reader. The
+// inline copy into DST is emitted where the load is.
+void sinkDstOperandLoads(Region &region) {
+  region.walk([&](OperandLoadStoreRegisterOpInterface op) {
+    for (int64_t operandIdx : op.getOperandsLoadFromDstRegister()) {
+      if (!op.isScalarOperand(operandIdx) &&
+          isCBLoad(op->getOperand(operandIdx))) {
+        op->getOperand(operandIdx).getDefiningOp()->moveBefore(op);
+      }
+    }
+  });
+}
+
+DstAccessCollection
+collectDstAccessesInline(Region &region, Operation *outermostInnerComputeLoop,
+                         unsigned dstCapacity) {
+  CopyInfoMap copyInfos;
+  DstIntermediatesMap dstIntermediates;
+
+  // Free slices, kept in descending order so the lowest id is taken first.
+  SmallVector<int> freeSlices;
+  for (int slice = static_cast<int>(dstCapacity) - 1; slice >= 0; --slice) {
+    freeSlices.push_back(slice);
+  }
+  auto allocate = [&]() -> int {
+    TT_assertv(!freeSlices.empty(), "Out of dst slices");
+    return freeSlices.pop_back_val();
+  };
+  auto release = [&](int slice) {
+    freeSlices.push_back(slice);
+    llvm::sort(freeSlices, std::greater<int>());
+  };
+
+  // Readers left per compute op result (compute ops and CB stores; a stored
+  // result is never released).
+  llvm::DenseMap<Operation *, int64_t> remainingUses;
+  llvm::DenseMap<Operation *, int> resultSlice;
+  region.walk([&](OperandLoadStoreRegisterOpInterface op) {
+    remainingUses[op] = static_cast<int64_t>(
+        llvm::range_size(op->getResult(0).getUses()));
+  });
+
+  region.walk([&](OperandLoadStoreRegisterOpInterface op) {
+    struct DstOperand {
+      int slice;
+      Operation *producer; // null for a CB load copied in for this op
+    };
+    SmallVector<DstOperand> dstOperands;
+    const SmallVector<int64_t> dstOperandIndices =
+        op.getOperandsLoadFromDstRegister();
+    for (int64_t operandIdx : dstOperandIndices) {
+      if (op.isScalarOperand(operandIdx)) {
+        continue;
+      }
+      Value operand = op->getOperand(operandIdx);
+      if (isCBLoad(operand)) {
+        int slice = allocate();
+        collectDstLoadWithAccumAnalysis(
+            operand.getDefiningOp<affine::AffineLoadOp>(), operandIdx,
+            /*carriedOutputRegions=*/{}, /*accumOperandIndices=*/{}, copyInfos,
+            slice, outermostInnerComputeLoop, /*noAccumGuard=*/true);
+        dstOperands.push_back({slice, nullptr});
+      } else {
+        Operation *producer = operand.getDefiningOp();
+        dstOperands.push_back({resultSlice.at(producer), producer});
+      }
+    }
+    // An FPU binary reads its CB operands through the unpacker and a DST
+    // intermediate through dest reuse, which writes the result over that
+    // operand's slice; neither is listed among the operands loaded from DST.
+    for (OpOperand &use : op->getOpOperands()) {
+      if (llvm::is_contained(dstOperandIndices,
+                             static_cast<int64_t>(use.getOperandNumber()))) {
+        continue;
+      }
+      Operation *producer = use.get().getDefiningOp();
+      if (auto it = resultSlice.find(producer); it != resultSlice.end()) {
+        dstOperands.push_back({it->second, producer});
+      }
+    }
+    auto diesHere = [&](const DstOperand &operand) {
+      return !operand.producer || remainingUses[operand.producer] <= 1;
+    };
+
+    // In-place ops write over their first DST operand; other ops that read
+    // DST may write over any operand whose value dies here.
+    int outSlice = -1;
+    if (op.getDstRegInPlace() || op.isScalarOperand(1)) {
+      if (!dstOperands.empty() && diesHere(dstOperands.front())) {
+        outSlice = dstOperands.front().slice;
+      }
+    } else {
+      for (const DstOperand &operand : dstOperands) {
+        if (diesHere(operand)) {
+          outSlice = operand.slice;
+          break;
+        }
+      }
+    }
+    if (outSlice < 0) {
+      outSlice = allocate();
+    }
+
+    for (Operation *user : op->getResult(0).getUsers()) {
+      if (isCBStore(user)) {
+        collectDstStoreAccess(mlir::cast<affine::AffineStoreOp>(user),
+                              copyInfos, outSlice, outermostInnerComputeLoop);
+      } else {
+        dstIntermediates.try_emplace(op, DstIntermediateResult{
+                                             outSlice,
+                                             outermostInnerComputeLoop});
+      }
+    }
+    resultSlice[op] = outSlice;
+
+    for (const DstOperand &operand : dstOperands) {
+      bool dead = true;
+      if (operand.producer) {
+        dead = --remainingUses[operand.producer] == 0;
+      }
+      if (dead && operand.slice != outSlice) {
+        release(operand.slice);
+      }
+    }
+  });
+  return {copyInfos, dstIntermediates};
+}
+
 } // namespace detail
 } // namespace mlir::tt::d2m
