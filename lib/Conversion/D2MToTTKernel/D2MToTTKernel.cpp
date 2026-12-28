@@ -501,8 +501,12 @@ static Value getOutCB(ConversionPatternRewriter &rewriter, Operation *op) {
   return getRemappedFirstL1Cb(rewriter, op, /*forInput=*/false);
 }
 
-// Check if an operand comes from DST.
+// Check if an operand comes from DST. A DST value whose element type differs
+// from the DST buffer's is read through a d2m.dst_reinterpret_cast.
 static bool operandFromDst(Value operand) {
+  if (auto cast = operand.getDefiningOp<d2m::DstReinterpretCastOp>()) {
+    operand = cast.getInput();
+  }
   if (auto affineLoad = operand.getDefiningOp<affine::AffineLoadOp>()) {
     return ttcore::getMemorySpace(affineLoad.getMemRef()) ==
            ttcore::MemorySpace::RegisterDst;
