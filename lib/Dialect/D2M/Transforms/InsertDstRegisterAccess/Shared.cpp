@@ -220,9 +220,13 @@ void debugDumpDstSliceAllocator(StringRef header, ArrayRef<unsigned> sliceStack,
 } // namespace
 
 unsigned DstSliceAllocator::allocateInput() {
-  TT_assertv(!sliceStack.empty(), "Out of dst slices");
-
-  unsigned id = sliceStack.pop_back_val();
+  unsigned id;
+  if (sliceStack.empty() && softOverflow) {
+    id = overflowSlice();
+  } else {
+    TT_assertv(!sliceStack.empty(), "Out of dst slices");
+    id = sliceStack.pop_back_val();
+  }
   currSliceIndex = id;
   inputStack.push_back(id);
 
@@ -237,6 +241,12 @@ unsigned DstSliceAllocator::allocateInputStrided(unsigned stride) {
     return allocateInput();
   }
 
+  if (sliceStack.size() < stride && softOverflow) {
+    unsigned id = overflowSlice();
+    currSliceIndex = id;
+    inputStack.push_back(id);
+    return id;
+  }
   TT_assertv(sliceStack.size() >= stride,
              "Out of dst slices for strided input allocation");
 
@@ -259,9 +269,13 @@ unsigned DstSliceAllocator::allocateInputStrided(unsigned stride) {
 }
 
 unsigned DstSliceAllocator::allocateOutput() {
-  TT_assertv(!sliceStack.empty(), "Out of dst slices");
-
-  unsigned id = sliceStack.pop_back_val();
+  unsigned id;
+  if (sliceStack.empty() && softOverflow) {
+    id = overflowSlice();
+  } else {
+    TT_assertv(!sliceStack.empty(), "Out of dst slices");
+    id = sliceStack.pop_back_val();
+  }
   currSliceIndex = id;
 
   debugDumpDstSliceAllocator("== ALLOCATE OUTPUT ==", sliceStack, inputStack,
@@ -270,9 +284,13 @@ unsigned DstSliceAllocator::allocateOutput() {
 }
 
 unsigned DstSliceAllocator::allocateScratch() {
-  TT_assertv(!sliceStack.empty(), "Out of dst slices");
-
-  unsigned id = sliceStack.pop_back_val();
+  unsigned id;
+  if (sliceStack.empty() && softOverflow) {
+    id = overflowSlice();
+  } else {
+    TT_assertv(!sliceStack.empty(), "Out of dst slices");
+    id = sliceStack.pop_back_val();
+  }
   scratchSlots.push_back(id);
 
   // Intentionally do NOT update `currSliceIndex` or `inputStack`.

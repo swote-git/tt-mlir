@@ -161,7 +161,21 @@ public:
   void deallocateIntermediate(unsigned id);
   void deallocateAllButFirstInput();
 
+  // With soft overflow, running out of slices sets overflowed() and returns
+  // the out-of-range id `dstSliceCapacity` instead of asserting, so a caller
+  // can probe whether an allocation strategy fits before committing to it.
+  void setSoftOverflow(bool enable) { softOverflow = enable; }
+  bool overflowed() const { return didOverflow; }
+
 private:
+  // Returns the out-of-range id for a soft overflow (see setSoftOverflow).
+  unsigned overflowSlice() {
+    didOverflow = true;
+    return dstSliceCapacity;
+  }
+
+  bool softOverflow = false;
+  bool didOverflow = false;
   unsigned dstSliceCapacity = 0;
   std::optional<unsigned> currSliceIndex;
   SmallVector<unsigned, 16> inputStack;

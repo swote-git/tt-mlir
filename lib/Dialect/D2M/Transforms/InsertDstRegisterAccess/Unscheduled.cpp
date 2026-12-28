@@ -19,6 +19,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 
+#include <functional>
 #include <optional>
 
 #define DEBUG_TYPE "D2MInsertDstRegisterAccessUnscheduled"
@@ -38,12 +39,16 @@ using namespace detail;
 // scratch via `allocateScratch()`.
 // ---------------------------------------------------------------------------
 
+// With `overflowed` set, running out of DST slices is reported there instead of
+// asserting (the collection is then unusable).
 static DstAccessCollection
 collectDstAccesses(GenericOp gOp, Region &region,
-                   Operation *outermostInnerComputeLoop, unsigned dstCapacity) {
+                   Operation *outermostInnerComputeLoop, unsigned dstCapacity,
+                   bool *overflowed = nullptr) {
   splitSharedCBLoads(region);
   CopyInfoMap copyInfos;
   DstSliceAllocator dstAllocator(dstCapacity);
+  dstAllocator.setSoftOverflow(overflowed != nullptr);
   DstIntermediatesMap dstIntermediates;
   llvm::DenseMap<Operation *, int64_t> remainingUses;
 
@@ -274,7 +279,215 @@ collectDstAccesses(GenericOp gOp, Region &region,
                          outermostInnerComputeLoop);
     }
   });
+  if (overflowed) {
+    *overflowed = dstAllocator.overflowed();
+  }
   return {copyInfos, dstIntermediates};
+}
+
+// ---------------------------------------------------------------------------
+// Unscheduled fallback: inline DST loads with liveness-based slices.
+//
+// collectDstAccesses copies every CB operand of the compute loop into DST in a
+// nest that runs before the loop, so all of them hold a slice at the same time.
+// An elementwise body with more CB operands than DST has slices cannot be
+// placed that way (a matmul's batch-norm, residual and ReLU epilogue has 10
+// against 4 f32 slices). In an all-parallel body nothing is carried across
+// iterations, so each operand can instead be copied in right before the op
+// that reads it, and a slice can be reused once the last reader of its value
+// has run. Results stored to CBs keep their slices: the store nest runs after
+// the loop.
+// ---------------------------------------------------------------------------
+
+static bool isCBLoad(Value value) {
+  auto load = value.getDefiningOp<affine::AffineLoadOp>();
+  return load &&
+         ttcore::getMemorySpace(load.getMemRef()) !=
+             ttcore::MemorySpace::RegisterDst;
+}
+
+static bool isCBStore(Operation *op) {
+  auto store = mlir::dyn_cast<affine::AffineStoreOp>(op);
+  return store && ttcore::getMemorySpace(store.getMemRef()) !=
+                      ttcore::MemorySpace::RegisterDst;
+}
+
+// Whether collectDstAccessesInline supports the compute loop `region`.
+static bool canInlineDstLoads(GenericOp gOp, Region &region) {
+  if (!gOp.isAllParallel()) {
+    return false;
+  }
+  Block *computeBlock = nullptr;
+  WalkResult walk =
+      region.walk([&](OperandLoadStoreRegisterOpInterface op) -> WalkResult {
+        if (op->getNumResults() != 1u || op.getDstInputSliceStride() != 1 ||
+            op.getNumDstScratchSlices() != 0 ||
+            mlir::isa<d2m::TileMatmulOp>(op) || isTileReductionOp(op)) {
+          return WalkResult::interrupt();
+        }
+        if (!computeBlock) {
+          computeBlock = op->getBlock();
+        } else if (op->getBlock() != computeBlock) {
+          return WalkResult::interrupt();
+        }
+        for (int64_t operandIdx : op.getOperandsLoadFromDstRegister()) {
+          if (op.isScalarOperand(operandIdx)) {
+            continue;
+          }
+          Value operand = op->getOperand(operandIdx);
+          if (isCBLoad(operand)) {
+            Operation *load = operand.getDefiningOp();
+            if (!load->hasOneUse() || load->getBlock() != computeBlock) {
+              return WalkResult::interrupt();
+            }
+            continue;
+          }
+          if (!operand.getDefiningOp<OperandLoadStoreRegisterOpInterface>()) {
+            return WalkResult::interrupt();
+          }
+        }
+        for (Operation *user : op->getResult(0).getUsers()) {
+          if (!user->hasTrait<D2MGenericRegionComputeOpTrait>() &&
+              !isCBStore(user)) {
+            return WalkResult::interrupt();
+          }
+        }
+        return WalkResult::advance();
+      });
+  return !walk.wasInterrupted() && computeBlock;
+}
+
+// Moves each CB load that feeds a DST operand to just before its reader. The
+// inline copy into DST is emitted where the load is.
+static void sinkDstOperandLoads(Region &region) {
+  region.walk([&](OperandLoadStoreRegisterOpInterface op) {
+    for (int64_t operandIdx : op.getOperandsLoadFromDstRegister()) {
+      if (!op.isScalarOperand(operandIdx) &&
+          isCBLoad(op->getOperand(operandIdx))) {
+        op->getOperand(operandIdx).getDefiningOp()->moveBefore(op);
+      }
+    }
+  });
+}
+
+static DstAccessCollection
+collectDstAccessesInline(Region &region, Operation *outermostInnerComputeLoop,
+                         unsigned dstCapacity) {
+  CopyInfoMap copyInfos;
+  DstIntermediatesMap dstIntermediates;
+
+  // Free slices, kept in descending order so the lowest id is taken first.
+  SmallVector<int> freeSlices;
+  for (int slice = static_cast<int>(dstCapacity) - 1; slice >= 0; --slice) {
+    freeSlices.push_back(slice);
+  }
+  auto allocate = [&]() -> int {
+    TT_assertv(!freeSlices.empty(), "Out of dst slices");
+    return freeSlices.pop_back_val();
+  };
+  auto release = [&](int slice) {
+    freeSlices.push_back(slice);
+    llvm::sort(freeSlices, std::greater<int>());
+  };
+
+  // Readers left per compute op result (compute ops and CB stores; a stored
+  // result is never released).
+  llvm::DenseMap<Operation *, int64_t> remainingUses;
+  llvm::DenseMap<Operation *, int> resultSlice;
+  region.walk([&](OperandLoadStoreRegisterOpInterface op) {
+    remainingUses[op] = static_cast<int64_t>(
+        llvm::range_size(op->getResult(0).getUses()));
+  });
+
+  region.walk([&](OperandLoadStoreRegisterOpInterface op) {
+    struct DstOperand {
+      int slice;
+      Operation *producer; // null for a CB load copied in for this op
+    };
+    SmallVector<DstOperand> dstOperands;
+    for (int64_t operandIdx : op.getOperandsLoadFromDstRegister()) {
+      if (op.isScalarOperand(operandIdx)) {
+        continue;
+      }
+      Value operand = op->getOperand(operandIdx);
+      if (isCBLoad(operand)) {
+        int slice = allocate();
+        collectDstLoadWithAccumAnalysis(
+            operand.getDefiningOp<affine::AffineLoadOp>(), operandIdx,
+            /*carriedOutputRegions=*/{}, /*accumOperandIndices=*/{}, copyInfos,
+            slice, outermostInnerComputeLoop, /*noAccumGuard=*/true);
+        dstOperands.push_back({slice, nullptr});
+      } else {
+        Operation *producer = operand.getDefiningOp();
+        dstOperands.push_back({resultSlice.at(producer), producer});
+      }
+    }
+    auto diesHere = [&](const DstOperand &operand) {
+      return !operand.producer || remainingUses[operand.producer] <= 1;
+    };
+
+    // In-place ops write over their first DST operand; other ops that read
+    // DST may write over any operand whose value dies here.
+    int outSlice = -1;
+    if (op.getDstRegInPlace() || op.isScalarOperand(1)) {
+      if (!dstOperands.empty() && diesHere(dstOperands.front())) {
+        outSlice = dstOperands.front().slice;
+      }
+    } else {
+      for (const DstOperand &operand : dstOperands) {
+        if (diesHere(operand)) {
+          outSlice = operand.slice;
+          break;
+        }
+      }
+    }
+    if (outSlice < 0) {
+      outSlice = allocate();
+    }
+
+    for (Operation *user : op->getResult(0).getUsers()) {
+      if (isCBStore(user)) {
+        collectDstStoreAccess(mlir::cast<affine::AffineStoreOp>(user),
+                              copyInfos, outSlice, outermostInnerComputeLoop);
+      } else {
+        dstIntermediates.try_emplace(op, DstIntermediateResult{
+                                             outSlice,
+                                             outermostInnerComputeLoop});
+      }
+    }
+    resultSlice[op] = outSlice;
+
+    for (const DstOperand &operand : dstOperands) {
+      bool dead = true;
+      if (operand.producer) {
+        dead = --remainingUses[operand.producer] == 0;
+      }
+      if (dead && operand.slice != outSlice) {
+        release(operand.slice);
+      }
+    }
+  });
+  return {copyInfos, dstIntermediates};
+}
+
+// Copies CB operands into DST where they are loaded and stores results in a
+// nest after the compute loop (as the scheduled pass does).
+static void dataCopyGenerateInline(PatternRewriter &rewriter, Location loc,
+                                   Value dst, const CopyInfoMap &copyInfos,
+                                   bool disableL1Acc) {
+  for (const auto &[loopNestOrOp, copyInfo] : copyInfos) {
+    rewriter.setInsertionPointAfter(loopNestOrOp);
+    auto insertionPointAfterLoopNest = rewriter.saveInsertionPoint();
+
+    rewriter.setInsertionPoint(loopNestOrOp);
+    emitDstCopyNest(rewriter, loopNestOrOp, dst, copyInfo.loads,
+                    /*isLoadSide=*/true, /*cloneLoopNest=*/false, disableL1Acc);
+
+    rewriter.restoreInsertionPoint(insertionPointAfterLoopNest);
+    emitDstCopyNest(rewriter, loopNestOrOp, dst, copyInfo.stores,
+                    /*isLoadSide=*/false, /*cloneLoopNest=*/true,
+                    /*disableL1Acc=*/true);
+  }
 }
 
 // Wraps the pre-existing compute loop with two additional copy nests:
@@ -376,12 +589,30 @@ struct D2MInsertDstRegisterAccessUnscheduledRewriter final
             disableL1Acc || !hasTileMatmul(loopOp) ||
             !allTileMatmulOutputsSupportPackerL1Acc(loopOp);
 
-        auto [copyInfos, dstIntermediates] =
-            collectDstAccesses(gOp, *loopRegion, loopOp, dstCapacity);
+        // Probe the copy-in nest first; fall back to inline loads when its
+        // operands do not fit in DST.
+        bool overflowed = false;
+        DstAccessCollection collection = collectDstAccesses(
+            gOp, *loopRegion, loopOp, dstCapacity,
+            canInlineDstLoads(gOp, *loopRegion) ? &overflowed : nullptr);
+        if (overflowed) {
+          sinkDstOperandLoads(*loopRegion);
+          collection =
+              collectDstAccessesInline(*loopRegion, loopOp, dstCapacity);
+          modified |= insertDstRegisterAccessFinalize(
+              rewriter, gOp, *loopRegion, dstCapacity, loopOp,
+              disablePackerL1Acc, collection.copyInfos,
+              collection.dstIntermediates,
+              [](PatternRewriter &rw, Location loc, Value dst,
+                 const CopyInfoMap &ci, bool disableL1Acc) {
+                dataCopyGenerateInline(rw, loc, dst, ci, disableL1Acc);
+              });
+          return WalkResult::advance();
+        }
 
         modified |= insertDstRegisterAccessFinalize(
             rewriter, gOp, *loopRegion, dstCapacity, loopOp, disablePackerL1Acc,
-            copyInfos, dstIntermediates,
+            collection.copyInfos, collection.dstIntermediates,
             [](PatternRewriter &rw, Location loc, Value dst,
                const CopyInfoMap &ci, bool disableL1Acc) {
               dataCopyGenerate(rw, loc, dst, ci, disableL1Acc);
