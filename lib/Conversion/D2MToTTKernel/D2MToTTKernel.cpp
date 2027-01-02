@@ -1520,7 +1520,19 @@ public:
           auto scalarParam = scalarToI32Bits(rewriter, loc, adaptor.getRhs());
           rewriter.create<ttkernel::MulUnaryTileOp>(loc, dstIdx, scalarParam);
         } else if constexpr (std::is_same_v<ConcreteOp, d2m::TileDivOp>) {
-          auto scalarParam = scalarToI32Bits(rewriter, loc, adaptor.getRhs());
+          // div_unary_tile multiplies by its parameter (as TTNN passes the
+          // reciprocal), so pass 1 / rhs.
+          Value divisor = adaptor.getRhs();
+          if (auto floatType = mlir::dyn_cast<FloatType>(divisor.getType())) {
+            if (!floatType.isF32()) {
+              divisor = rewriter.create<arith::ExtFOp>(
+                  loc, rewriter.getF32Type(), divisor);
+            }
+            Value one = rewriter.create<arith::ConstantOp>(
+                loc, rewriter.getF32FloatAttr(1.0f));
+            divisor = rewriter.create<arith::DivFOp>(loc, one, divisor);
+          }
+          auto scalarParam = scalarToI32Bits(rewriter, loc, divisor);
           rewriter.create<ttkernel::DivUnaryTileOp>(loc, dstIdx, scalarParam);
         } else if constexpr (std::is_same_v<ConcreteOp, d2m::TilePowOp>) {
           auto scalarParam = scalarToI32Bits(rewriter, loc, adaptor.getRhs());

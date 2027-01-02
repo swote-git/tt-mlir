@@ -116,12 +116,16 @@ func.func @test_multiply_scalar_bf16(%in: !ttype_bf16) -> (!ttype_bf16) {
 
 // -----
 
-// Scalar div: f32 uses div_unary_tile.
+// Scalar div: f32 uses div_unary_tile. div_unary_tile multiplies by its
+// parameter, so it gets the bits of 1 / rhs.
 
 !ttype_f32 = tensor<32x32xf32>
 // CHECK-LABEL: func.func @test_div_scalar_f32
 func.func @test_div_scalar_f32(%in: !ttype_f32) -> (!ttype_f32) {
-  // CHECK: ttkernel.div_unary_tile(
+  // CHECK: %[[ONE:.*]] = arith.constant 1.000000e+00 : f32
+  // CHECK: %[[RECIP:.*]] = arith.divf %[[ONE]], %{{.*}} : f32
+  // CHECK: %[[BITS:.*]] = arith.bitcast %[[RECIP]] : f32 to i32
+  // CHECK: ttkernel.div_unary_tile(%{{.*}}, %[[BITS]])
   %cst = "ttir.constant"() {value = dense<3.000000e+00> : tensor<32x32xf32>} : () -> !ttype_f32
   %0 = "ttir.div"(%in, %cst) : (!ttype_f32, !ttype_f32) -> !ttype_f32
   return %0 : !ttype_f32
@@ -129,12 +133,16 @@ func.func @test_div_scalar_f32(%in: !ttype_f32) -> (!ttype_f32) {
 
 // -----
 
-// Scalar div: bf16 uses div_unary_tile.
+// Scalar div: bf16 uses div_unary_tile with the f32 reciprocal of rhs.
 
 !ttype_bf16 = tensor<32x32xbf16>
 // CHECK-LABEL: func.func @test_div_scalar_bf16
 func.func @test_div_scalar_bf16(%in: !ttype_bf16) -> (!ttype_bf16) {
-  // CHECK: ttkernel.div_unary_tile(
+  // CHECK: %[[EXT:.*]] = arith.extf %{{.*}} : bf16 to f32
+  // CHECK: %[[ONE:.*]] = arith.constant 1.000000e+00 : f32
+  // CHECK: %[[RECIP:.*]] = arith.divf %[[ONE]], %[[EXT]] : f32
+  // CHECK: %[[BITS:.*]] = arith.bitcast %[[RECIP]] : f32 to i32
+  // CHECK: ttkernel.div_unary_tile(%{{.*}}, %[[BITS]])
   %cst = "ttir.constant"() {value = dense<3.000000e+00> : tensor<32x32xbf16>} : () -> !ttype_bf16
   %0 = "ttir.div"(%in, %cst) : (!ttype_bf16, !ttype_bf16) -> !ttype_bf16
   return %0 : !ttype_bf16
