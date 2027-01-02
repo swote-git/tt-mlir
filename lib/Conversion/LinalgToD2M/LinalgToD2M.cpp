@@ -11,6 +11,7 @@
 #include "ttmlir/Dialect/D2M/Utils/VirtualGrid.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCore.h"
 #include "ttmlir/Dialect/TTCore/IR/TTCoreOpsTypes.h"
+#include "ttmlir/Dialect/TTCore/IR/Utils.h"
 #include "ttmlir/Dialect/TTIR/IR/TTIR.h"
 #include "ttmlir/Dialect/TTIR/IR/TTIROps.h"
 
@@ -802,8 +803,11 @@ Value createRowMajorLayoutOp(PatternRewriter &rewriter, Location loc,
 // runs must meet the NoC alignment, so Ci * element size is checked against the
 // DRAM alignment of the target.
 struct ConvToWindowMatmulPattern : public OpRewritePattern<linalg::GenericOp> {
+  // Runs before the reduction and contraction normalizations, which would
+  // otherwise reshape the window generic first.
   ConvToWindowMatmulPattern(MLIRContext *ctx, ttcore::MemorySpace memSpace)
-      : OpRewritePattern<linalg::GenericOp>(ctx), memSpace(memSpace) {}
+      : OpRewritePattern<linalg::GenericOp>(ctx, /*benefit=*/2),
+        memSpace(memSpace) {}
 
   LogicalResult matchAndRewrite(linalg::GenericOp op,
                                 PatternRewriter &rewriter) const override {
@@ -869,37 +873,32 @@ struct ConvToWindowMatmulPattern : public OpRewritePattern<linalg::GenericOp> {
     Location loc = op.getLoc();
     int64_t m = outH * outW;
     int64_t k = filterH * filterW * numChannels;
-    AffineExpr rowM = d(0), colK = d(1);
-    AffineMap window = AffineMap::get(
-        2, 0,
-        {rowM.floorDiv(outW) * sh + colK.floorDiv(filterW * numChannels),
-         (rowM % outW) * sw + colK.floorDiv(numChannels) % filterW,
-         colK % numChannels},
-        ctx);
+    int64_t elementBytes = elementType.getIntOrFloatBitWidth() / 8;
+
+    // D2M stages each core's shard of the im2col in L1 twice (gathered
+    // row-major, then tilized). A large im2col, like ResNet50's 7x7 stem
+    // (12544 x 1568), is split into groups of filter rows whose partial
+    // products are summed.
+    ArrayRef<int64_t> grid =
+        ttcore::lookupDevice(op).getWorkerGrid().getShape();
+    int64_t rowsPerGroup = filterH;
+    while (rowsPerGroup > 1 &&
+           estimateIm2colShardBytes(grid, m,
+                                    rowsPerGroup * filterW * numChannels,
+                                    elementBytes) > kIm2colShardBudgetBytes) {
+      --rowsPerGroup;
+    }
+    std::optional<APFloat> initValue = getFillConstant(init);
+    if (rowsPerGroup < filterH && (!initValue || !initValue->isZero())) {
+      return rewriter.notifyMatchFailure(
+          op, "a split convolution needs a zero-filled init");
+    }
 
     Value rowMajorInput =
         createRowMajorLayoutOp(rewriter, loc, input, memSpace);
-    RankedTensorType viewType =
-        getRowMajorDeviceType(ctx, {m, k}, elementType, memSpace);
-    Value view = rewriter.create<d2m::ViewLayoutOp>(
-        loc, viewType, rowMajorInput,
-        d2m::utils::projectLogicalMapToUnitDeviceSpace(rewriter, window),
-        /*reinterpretLayout=*/false);
-    auto im2colType = RankedTensorType::get({m, k}, elementType);
-    auto im2colEmpty = rewriter.create<d2m::EmptyOp>(loc, im2colType.getShape(),
-                                                     elementType, Attribute());
-    Value im2col =
-        rewriter.create<d2m::ToLayoutOp>(loc, view, im2colEmpty).getResult(0);
-
-    Value filterK = rewriter.create<tensor::CollapseShapeOp>(
-        loc,
-        RankedTensorType::get({k, outChannels}, filterType.getElementType()),
-        filter, ArrayRef<ReassociationIndices>{{0, 1, 2}, {3}});
-    Value initM = rewriter.create<tensor::CollapseShapeOp>(
-        loc,
-        RankedTensorType::get({m, outChannels}, outputType.getElementType()),
-        init, ArrayRef<ReassociationIndices>{{0, 1}, {2}});
-
+    Value rowMajorFilter;
+    Type accType = outputType.getElementType();
+    auto accMType = RankedTensorType::get({m, outChannels}, accType);
     SmallVector<AffineMap> matmulMaps = {
         AffineMap::get(3, 0, {d(0), d(2)}, ctx),
         AffineMap::get(3, 0, {d(2), d(1)}, ctx),
@@ -907,15 +906,255 @@ struct ConvToWindowMatmulPattern : public OpRewritePattern<linalg::GenericOp> {
     SmallVector<utils::IteratorType> iterators = {
         utils::IteratorType::parallel, utils::IteratorType::parallel,
         utils::IteratorType::reduction};
-    auto matmul = rewriter.create<linalg::GenericOp>(
-        loc, TypeRange{initM.getType()}, ValueRange{im2col, filterK},
-        ValueRange{initM}, matmulMaps, iterators);
-    rewriter.cloneRegionBefore(op.getRegion(), matmul.getRegion(),
-                               matmul.getRegion().end());
+    AffineExpr rowM = d(0), colK = d(1);
+    SmallVector<Value> partials;
+    for (int64_t kh0 = 0; kh0 < filterH; kh0 += rowsPerGroup) {
+      int64_t rows = std::min(rowsPerGroup, filterH - kh0);
+      int64_t kg = rows * filterW * numChannels;
+      AffineMap window = AffineMap::get(
+          2, 0,
+          {rowM.floorDiv(outW) * sh + kh0 +
+               colK.floorDiv(filterW * numChannels),
+           (rowM % outW) * sw + colK.floorDiv(numChannels) % filterW,
+           colK % numChannels},
+          ctx);
+      Value im2col = viewToHost(rewriter, loc, rowMajorInput, window, {m, kg},
+                                elementType);
+
+      Value filterK, initM;
+      if (rows == filterH) {
+        filterK = rewriter.create<tensor::CollapseShapeOp>(
+            loc,
+            RankedTensorType::get({k, outChannels},
+                                  filterType.getElementType()),
+            filter, ArrayRef<ReassociationIndices>{{0, 1, 2}, {3}});
+        initM = rewriter.create<tensor::CollapseShapeOp>(
+            loc, accMType, init, ArrayRef<ReassociationIndices>{{0, 1}, {2}});
+      } else {
+        // Filter rows [kh0, kh0 + rows) as [kg, Co], a view of the row-major
+        // filter with contiguous Co runs.
+        if (!rowMajorFilter) {
+          rowMajorFilter =
+              createRowMajorLayoutOp(rewriter, loc, filter, memSpace);
+        }
+        AffineMap filterRows = AffineMap::get(
+            2, 0,
+            {kh0 + rowM.floorDiv(filterW * numChannels),
+             rowM.floorDiv(numChannels) % filterW, rowM % numChannels, colK},
+            ctx);
+        filterK = viewToHost(rewriter, loc, rowMajorFilter, filterRows,
+                             {kg, outChannels}, filterType.getElementType());
+        Value empty =
+            rewriter.create<tensor::EmptyOp>(loc, accMType.getShape(), accType);
+        Value zero = rewriter.create<arith::ConstantOp>(
+            loc, rewriter.getZeroAttr(accType));
+        initM = rewriter.create<linalg::FillOp>(loc, zero, empty).getResult(0);
+      }
+      auto matmul = rewriter.create<linalg::GenericOp>(
+          loc, TypeRange{accMType}, ValueRange{im2col, filterK},
+          ValueRange{initM}, matmulMaps, iterators);
+      rewriter.cloneRegionBefore(op.getRegion(), matmul.getRegion(),
+                                 matmul.getRegion().end());
+      partials.push_back(matmul.getResult(0));
+    }
+
+    Value sum = partials.front();
+    if (partials.size() > 1) {
+      AffineMap identity = rewriter.getMultiDimIdentityMap(2);
+      SmallVector<AffineMap> sumMaps(partials.size() + 1, identity);
+      Value empty =
+          rewriter.create<tensor::EmptyOp>(loc, accMType.getShape(), accType);
+      sum = rewriter
+                .create<linalg::GenericOp>(
+                    loc, TypeRange{accMType}, partials, ValueRange{empty},
+                    sumMaps,
+                    SmallVector<utils::IteratorType>(
+                        2, utils::IteratorType::parallel),
+                    [&](OpBuilder &builder, Location bodyLoc, ValueRange args) {
+                      Value acc = args[0];
+                      for (Value arg : args.drop_front().drop_back()) {
+                        acc = builder.create<arith::AddFOp>(bodyLoc, acc, arg);
+                      }
+                      builder.create<linalg::YieldOp>(bodyLoc, acc);
+                    })
+                .getResult(0);
+    }
     Value result = rewriter.create<tensor::ExpandShapeOp>(
-        loc, outputType, matmul.getResult(0),
-        ArrayRef<ReassociationIndices>{{0, 1}, {2}});
+        loc, outputType, sum, ArrayRef<ReassociationIndices>{{0, 1}, {2}});
     rewriter.replaceOp(op, result);
+    return success();
+  }
+
+private:
+  // Per-core L1 budget for the two staged copies of an im2col shard.
+  static constexpr int64_t kIm2colShardBudgetBytes = 512 * 1024;
+
+  // A rough model of grid selection for the im2col A[m, k]: m tile rows
+  // spread over the grid's rows, k tile columns over the largest divisor of
+  // their count that fits the grid's columns (reduced dims are not padded).
+  static int64_t estimateIm2colShardBytes(ArrayRef<int64_t> grid, int64_t m,
+                                          int64_t k, int64_t elementBytes) {
+    int64_t mTiles = llvm::divideCeil(m, 32), kTiles = llvm::divideCeil(k, 32);
+    int64_t kCols = 1;
+    for (int64_t c = std::min<int64_t>(grid.back(), kTiles); c > 1; --c) {
+      if (kTiles % c == 0) {
+        kCols = c;
+        break;
+      }
+    }
+    int64_t rowsPerCore = llvm::divideCeil(mTiles, grid.front()) * 32;
+    int64_t colsPerCore = kTiles / kCols * 32;
+    return 2 * rowsPerCore * colsPerCore * elementBytes;
+  }
+
+  // A d2m.view_layout of `rowMajor` with logical map `map` to the host tensor
+  // `shape`, as TTIRToD2M lowers a tensor manipulation.
+  Value viewToHost(PatternRewriter &rewriter, Location loc, Value rowMajor,
+                   AffineMap map, ArrayRef<int64_t> shape,
+                   Type elementType) const {
+    RankedTensorType viewType = getRowMajorDeviceType(
+        rewriter.getContext(), shape, elementType, memSpace);
+    Value view = rewriter.create<d2m::ViewLayoutOp>(
+        loc, viewType, rowMajor,
+        d2m::utils::projectLogicalMapToUnitDeviceSpace(rewriter, map),
+        /*reinterpretLayout=*/false);
+    auto empty =
+        rewriter.create<d2m::EmptyOp>(loc, shape, elementType, Attribute());
+    return rewriter.create<d2m::ToLayoutOp>(loc, view, empty).getResult(0);
+  }
+
+public:
+  ttcore::MemorySpace memSpace;
+};
+
+// A 2-D max pooling over a pre-padded HWC input,
+//   out(oh, ow, c) = max(out, in(oh * sh + kh, ow * sw + kw, c))
+// over a KH x KW window, becomes an elementwise max of KH * KW window views of
+// the row-major input. View (kh, kw) is
+//   V(m, c) = in((m / OW) * sh + kh, (m % OW) * sw + kw, c)
+// with m = oh * OW + ow, so each gathers contiguous C runs like the
+// convolution's im2col.
+struct MaxPoolToWindowMaxPattern : public OpRewritePattern<linalg::GenericOp> {
+  // Runs before the reduction and contraction normalizations, which would
+  // otherwise reshape the window generic first.
+  MaxPoolToWindowMaxPattern(MLIRContext *ctx, ttcore::MemorySpace memSpace)
+      : OpRewritePattern<linalg::GenericOp>(ctx, /*benefit=*/2),
+        memSpace(memSpace) {}
+
+  LogicalResult matchAndRewrite(linalg::GenericOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!isTopLevel(op) || !op.hasPureTensorSemantics() ||
+        op.getNumDpsInputs() != 2 || op.getNumDpsInits() != 1 ||
+        !hasReduction(op)) {
+      return failure();
+    }
+    // yield(maximumf(out, in)) with the window operand unused.
+    Block *body = op.getBody();
+    auto yield = mlir::cast<linalg::YieldOp>(body->getTerminator());
+    auto max = yield.getOperand(0).getDefiningOp<arith::MaximumFOp>();
+    Value in = body->getArgument(0), out = body->getArgument(2);
+    if (!max || body->getOperations().size() != 2 ||
+        !((max.getLhs() == in && max.getRhs() == out) ||
+          (max.getLhs() == out && max.getRhs() == in))) {
+      return failure();
+    }
+    FailureOr<linalg::ConvolutionDimensions> dims =
+        linalg::inferConvolutionDims(mlir::cast<linalg::LinalgOp>(*op));
+    // The channel is in the input and the output but not the window, which
+    // inferConvolutionDims counts as a batch dim.
+    if (failed(dims) || dims->batch.size() != 1 || !dims->depth.empty() ||
+        !dims->inputChannel.empty() || !dims->outputChannel.empty() ||
+        dims->outputImage.size() != 2 || dims->filterLoop.size() != 2 ||
+        llvm::any_of(dims->dilations, [](int64_t d) { return d != 1; })) {
+      return rewriter.notifyMatchFailure(op, "not a 2-D HWC max pooling");
+    }
+
+    MLIRContext *ctx = op.getContext();
+    unsigned numLoops = op.getNumLoops();
+    auto d = [&](unsigned i) { return getAffineDimExpr(i, ctx); };
+    unsigned oh = dims->outputImage[0], ow = dims->outputImage[1];
+    unsigned kh = dims->filterLoop[0], kw = dims->filterLoop[1];
+    unsigned ch = dims->batch[0];
+    int64_t sh = dims->strides[0], sw = dims->strides[1];
+    SmallVector<AffineMap> maps = op.getIndexingMapsArray();
+    if (maps[0] != AffineMap::get(
+                       numLoops, 0,
+                       {d(oh) * sh + d(kh), d(ow) * sw + d(kw), d(ch)}, ctx) ||
+        maps[1] != AffineMap::get(numLoops, 0, {d(kh), d(kw)}, ctx) ||
+        maps[2] != AffineMap::get(numLoops, 0, {d(oh), d(ow), d(ch)}, ctx)) {
+      return rewriter.notifyMatchFailure(
+          op, "pooling maps are not HWC input, window, HWC output");
+    }
+
+    Value input = op.getDpsInputs()[0];
+    auto inputType = mlir::cast<RankedTensorType>(input.getType());
+    auto windowType =
+        mlir::cast<RankedTensorType>(op.getDpsInputs()[1].getType());
+    auto outputType =
+        mlir::cast<RankedTensorType>(op.getDpsInits()[0].getType());
+    if (!inputType.hasStaticShape() || !windowType.hasStaticShape() ||
+        !outputType.hasStaticShape()) {
+      return rewriter.notifyMatchFailure(op, "dynamic pooling shapes");
+    }
+    int64_t outH = outputType.getDimSize(0), outW = outputType.getDimSize(1);
+    int64_t numChannels = outputType.getDimSize(2);
+    int64_t windowH = windowType.getDimSize(0),
+            windowW = windowType.getDimSize(1);
+    if ((outH - 1) * sh + windowH > inputType.getDimSize(0) ||
+        (outW - 1) * sw + windowW > inputType.getDimSize(1)) {
+      return rewriter.notifyMatchFailure(op, "window reads past the input");
+    }
+    Type elementType = inputType.getElementType();
+    int64_t runBytes = numChannels * (elementType.getIntOrFloatBitWidth() / 8);
+    if (runBytes % d2m::utils::getNocAddressAlignmentBytes(
+                       op, ttcore::MemorySpace::DeviceDRAM) !=
+        0) {
+      return rewriter.notifyMatchFailure(op, "channel run is not NoC aligned");
+    }
+
+    Location loc = op.getLoc();
+    int64_t m = outH * outW;
+    Value rowMajorInput =
+        createRowMajorLayoutOp(rewriter, loc, input, memSpace);
+    RankedTensorType viewType =
+        getRowMajorDeviceType(ctx, {m, numChannels}, elementType, memSpace);
+    auto hostType = RankedTensorType::get({m, numChannels}, elementType);
+    AffineExpr row = d(0), col = d(1);
+    SmallVector<Value> windows;
+    for (int64_t i = 0; i < windowH; ++i) {
+      for (int64_t j = 0; j < windowW; ++j) {
+        AffineMap window = AffineMap::get(
+            2, 0, {row.floorDiv(outW) * sh + i, (row % outW) * sw + j, col},
+            ctx);
+        Value view = rewriter.create<d2m::ViewLayoutOp>(
+            loc, viewType, rowMajorInput,
+            d2m::utils::projectLogicalMapToUnitDeviceSpace(rewriter, window),
+            /*reinterpretLayout=*/false);
+        auto empty = rewriter.create<d2m::EmptyOp>(loc, hostType.getShape(),
+                                                   elementType, Attribute());
+        windows.push_back(
+            rewriter.create<d2m::ToLayoutOp>(loc, view, empty).getResult(0));
+      }
+    }
+
+    AffineMap identity = rewriter.getMultiDimIdentityMap(2);
+    SmallVector<AffineMap> elementwiseMaps(windows.size() + 1, identity);
+    SmallVector<utils::IteratorType> iterators(2,
+                                               utils::IteratorType::parallel);
+    Value init =
+        rewriter.create<tensor::EmptyOp>(loc, hostType.getShape(), elementType);
+    auto pooled = rewriter.create<linalg::GenericOp>(
+        loc, TypeRange{hostType}, windows, ValueRange{init}, elementwiseMaps,
+        iterators, [&](OpBuilder &builder, Location bodyLoc, ValueRange args) {
+          Value result = args[0];
+          for (Value arg : args.drop_front().drop_back()) {
+            result = builder.create<arith::MaximumFOp>(bodyLoc, result, arg);
+          }
+          builder.create<linalg::YieldOp>(bodyLoc, result);
+        });
+    rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(
+        op, outputType, pooled.getResult(0),
+        ArrayRef<ReassociationIndices>{{0, 1}, {2}});
     return success();
   }
 
@@ -2106,7 +2345,8 @@ public:
 void populateLinalgToD2MNormalizationPatterns(
     MLIRContext *ctx, RewritePatternSet &patterns,
     ttcore::MemorySpace defaultInputMemSpace) {
-  patterns.add<ConvToWindowMatmulPattern>(ctx, defaultInputMemSpace);
+  patterns.add<ConvToWindowMatmulPattern, MaxPoolToWindowMaxPattern>(
+      ctx, defaultInputMemSpace);
   patterns.add<DecomposeSoftmaxPattern, GeneralizeNamedOpPattern,
                CanonicalizeContractionLoopsPattern, SplitReductionMapPattern,
                KeepDimReductionPattern, SplitOutputPermutationPattern,
