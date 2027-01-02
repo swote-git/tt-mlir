@@ -987,7 +987,7 @@ struct ConvToWindowMatmulPattern : public OpRewritePattern<linalg::GenericOp> {
 
 private:
   // Per-core L1 budget for the two staged copies of an im2col shard.
-  static constexpr int64_t kIm2colShardBudgetBytes = 512 * 1024;
+  static constexpr int64_t kIm2colShardBudgetBytes = 768 * 1024;
 
   // A rough model of grid selection for the im2col A[m, k]: m tile rows
   // spread over the grid's rows, k tile columns over the largest divisor of
