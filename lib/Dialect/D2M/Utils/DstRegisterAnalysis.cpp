@@ -71,6 +71,50 @@ static DstExecutionClass classifyLinalgExecutionClass(linalg::GenericOp op) {
   return execClass;
 }
 
+// Peak number of values one tile of `op`'s body keeps in DST at once when the
+// DST pass copies each CB operand in right before its reader (its inline
+// mode): operands copied from CBs until that reader has run, intermediates
+// until their last reader, results stored to CBs until the end. At least 2,
+// the share the pass has always given SFPU bodies.
+static int64_t estimateDstSlotsPerTile(linalg::GenericOp op) {
+  Block &body = op.getRegion().front();
+  llvm::DenseMap<Operation *, int64_t> remainingUses;
+  for (Operation &nested : body) {
+    if (mlir::isa<OperandLoadStoreRegisterOpInterface>(nested) &&
+        nested.getNumResults() == 1) {
+      remainingUses[&nested] =
+          static_cast<int64_t>(llvm::range_size(nested.getResult(0).getUses()));
+    }
+  }
+  int64_t live = 0;
+  int64_t peak = 2;
+  for (Operation &nested : body) {
+    auto computeOp = mlir::dyn_cast<OperandLoadStoreRegisterOpInterface>(nested);
+    if (!computeOp) {
+      continue;
+    }
+    int64_t copiedIn = 0;
+    for (int64_t operandIdx : computeOp.getOperandsLoadFromDstRegister()) {
+      if (!computeOp.isScalarOperand(operandIdx) &&
+          mlir::isa<BlockArgument>(nested.getOperand(operandIdx))) {
+        ++copiedIn;
+      }
+    }
+    peak = std::max(peak, live + copiedIn + 1);
+    for (Value operand : nested.getOperands()) {
+      Operation *producer = operand.getDefiningOp();
+      auto it = producer ? remainingUses.find(producer) : remainingUses.end();
+      if (it != remainingUses.end() && --it->second == 0) {
+        --live;
+      }
+    }
+    if (nested.getNumResults() == 1 && !nested.getResult(0).use_empty()) {
+      ++live;
+    }
+  }
+  return peak;
+}
+
 static std::optional<int64_t>
 getMaxDstTilesForLinalgOp(linalg::GenericOp op,
                           unsigned maxDstPhysicalSizeTiles) {
@@ -94,17 +138,27 @@ getMaxDstTilesForLinalgOp(linalg::GenericOp op,
         tt.getElementType());
     dstLogicalSizeTiles = std::min(dstLogicalSizeTiles, perOut);
   }
+  // The DST pass types DST by the widest value the body holds there, inputs
+  // included (an f32 matmul result feeding a bf16 epilogue makes DST f32).
+  if (Type widest = getRegionLargestDstElemTypeOrNull(op.getRegion())) {
+    dstLogicalSizeTiles = std::min(
+        dstLogicalSizeTiles,
+        ttcore::getOpChipDescAttr(op).getDstLogicalSizeTiles(widest));
+  }
   if (maxDstPhysicalSizeTiles > 0) {
     dstLogicalSizeTiles =
         std::min(dstLogicalSizeTiles, maxDstPhysicalSizeTiles);
   }
-  // SFPU ops only get half of DST, and whatever is left is split evenly because
-  // every output must be resident simultaneously.
+  // SFPU bodies share DST among the values a tile keeps there at once (at
+  // least half of it per tile, as before), and whatever is left is split
+  // evenly because every output must be resident simultaneously.
   int64_t coResidentTiles = op.getOutputs().size();
   int64_t tilesOnHW =
       (classifyLinalgExecutionClass(op) == DstExecutionClass::FPU)
           ? static_cast<int64_t>(dstLogicalSizeTiles)
-          : static_cast<int64_t>(dstLogicalSizeTiles) / 2;
+          : std::max<int64_t>(coResidentTiles,
+                              static_cast<int64_t>(dstLogicalSizeTiles) /
+                                  estimateDstSlotsPerTile(op));
   if (tilesOnHW < coResidentTiles) {
     return std::nullopt;
   }

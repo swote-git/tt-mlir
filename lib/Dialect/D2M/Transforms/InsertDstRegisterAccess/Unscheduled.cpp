@@ -19,6 +19,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 
+#include <functional>
 #include <optional>
 
 #define DEBUG_TYPE "D2MInsertDstRegisterAccessUnscheduled"
@@ -38,12 +39,16 @@ using namespace detail;
 // scratch via `allocateScratch()`.
 // ---------------------------------------------------------------------------
 
+// With `overflowed` set, running out of DST slices is reported there instead of
+// asserting (the collection is then unusable).
 static DstAccessCollection
 collectDstAccesses(GenericOp gOp, Region &region,
-                   Operation *outermostInnerComputeLoop, unsigned dstCapacity) {
+                   Operation *outermostInnerComputeLoop, unsigned dstCapacity,
+                   bool *overflowed = nullptr) {
   splitSharedCBLoads(region);
   CopyInfoMap copyInfos;
   DstSliceAllocator dstAllocator(dstCapacity);
+  dstAllocator.setSoftOverflow(overflowed != nullptr);
   DstIntermediatesMap dstIntermediates;
   llvm::DenseMap<Operation *, int64_t> remainingUses;
 
@@ -274,7 +279,48 @@ collectDstAccesses(GenericOp gOp, Region &region,
                          outermostInnerComputeLoop);
     }
   });
+
+  // A tile stored straight from its CB load, with no compute op in between
+  // (LinalgToD2M's broadcasts), is copied through DST as well.
+  region.walk([&](affine::AffineStoreOp store) {
+    if (!isCBStore(store) || !isCBLoad(store.getValue()) ||
+        !mlir::isa<ttcore::TileType>(store.getValue().getType()) ||
+        !store.getValue().hasOneUse()) {
+      return;
+    }
+    int dstSlice = static_cast<int>(dstAllocator.allocateInput());
+    collectDstLoadWithAccumAnalysis(
+        store.getValue().getDefiningOp<affine::AffineLoadOp>(),
+        /*operandIdx=*/0, /*carriedOutputRegions=*/{},
+        /*accumOperandIndices=*/{}, copyInfos, dstSlice,
+        outermostInnerComputeLoop, /*noAccumGuard=*/true);
+    collectDstStoreAccess(store, copyInfos, dstSlice,
+                          outermostInnerComputeLoop);
+  });
+  if (overflowed) {
+    *overflowed = dstAllocator.overflowed();
+  }
   return {copyInfos, dstIntermediates};
+}
+
+// Copies CB operands into DST where they are loaded and stores results in a
+// nest after the compute loop (as the scheduled pass does).
+static void dataCopyGenerateInline(PatternRewriter &rewriter, Location loc,
+                                   Value dst, const CopyInfoMap &copyInfos,
+                                   bool disableL1Acc) {
+  for (const auto &[loopNestOrOp, copyInfo] : copyInfos) {
+    rewriter.setInsertionPointAfter(loopNestOrOp);
+    auto insertionPointAfterLoopNest = rewriter.saveInsertionPoint();
+
+    rewriter.setInsertionPoint(loopNestOrOp);
+    emitDstCopyNest(rewriter, loopNestOrOp, dst, copyInfo.loads,
+                    /*isLoadSide=*/true, /*cloneLoopNest=*/false, disableL1Acc);
+
+    rewriter.restoreInsertionPoint(insertionPointAfterLoopNest);
+    emitDstCopyNest(rewriter, loopNestOrOp, dst, copyInfo.stores,
+                    /*isLoadSide=*/false, /*cloneLoopNest=*/true,
+                    /*disableL1Acc=*/true);
+  }
 }
 
 // Wraps the pre-existing compute loop with two additional copy nests:
@@ -333,7 +379,22 @@ struct D2MInsertDstRegisterAccessUnscheduledRewriter final
         return failure();
       }
 
-      Type largestDstType = utils::getRegionLargestDstElemType(*genericRegion);
+      // A region of plain tile copies has no compute op to take the DST type
+      // from; use the copied tiles' element type.
+      Type largestDstType =
+          utils::getRegionLargestDstElemTypeOrNull(*genericRegion);
+      if (!largestDstType) {
+        genericRegion->walk([&](affine::AffineStoreOp store) {
+          if (auto tile = mlir::dyn_cast<ttcore::TileType>(
+                  store.getValue().getType());
+              tile && isCBStore(store) && isCBLoad(store.getValue())) {
+            largestDstType = tile.getElementType();
+          }
+        });
+      }
+      if (!largestDstType) {
+        return failure();
+      }
       const unsigned dstCapacity =
           ttcore::getOpChipDescAttr(gOp).getDstLogicalSizeTiles(
               largestDstType, false, maxDstPhysicalSizeTiles);
@@ -376,12 +437,41 @@ struct D2MInsertDstRegisterAccessUnscheduledRewriter final
             disableL1Acc || !hasTileMatmul(loopOp) ||
             !allTileMatmulOutputsSupportPackerL1Acc(loopOp);
 
-        auto [copyInfos, dstIntermediates] =
-            collectDstAccesses(gOp, *loopRegion, loopOp, dstCapacity);
+        // Each slice spans the tiles of the compute loops inside the root
+        // (buildLinearizedDstAccess), so DST holds dstCapacity / volume of
+        // them.
+        int64_t sliceVolume = 1;
+        loopRegion->walk([&](OperandLoadStoreRegisterOpInterface computeOp) {
+          sliceVolume = std::max(sliceVolume,
+                                 getDstSliceVolume(computeOp, loopOp));
+        });
+        const unsigned sliceCapacity = static_cast<unsigned>(std::max<int64_t>(
+            1, static_cast<int64_t>(dstCapacity) / sliceVolume));
+
+        // Probe the copy-in nest first; fall back to inline loads when its
+        // operands do not fit in DST.
+        bool overflowed = false;
+        DstAccessCollection collection = collectDstAccesses(
+            gOp, *loopRegion, loopOp, sliceCapacity,
+            canInlineDstLoads(gOp, *loopRegion) ? &overflowed : nullptr);
+        if (overflowed) {
+          sinkDstOperandLoads(*loopRegion);
+          collection =
+              collectDstAccessesInline(*loopRegion, loopOp, sliceCapacity);
+          modified |= insertDstRegisterAccessFinalize(
+              rewriter, gOp, *loopRegion, dstCapacity, loopOp,
+              disablePackerL1Acc, collection.copyInfos,
+              collection.dstIntermediates,
+              [](PatternRewriter &rw, Location loc, Value dst,
+                 const CopyInfoMap &ci, bool disableL1Acc) {
+                dataCopyGenerateInline(rw, loc, dst, ci, disableL1Acc);
+              });
+          return WalkResult::advance();
+        }
 
         modified |= insertDstRegisterAccessFinalize(
             rewriter, gOp, *loopRegion, dstCapacity, loopOp, disablePackerL1Acc,
-            copyInfos, dstIntermediates,
+            collection.copyInfos, collection.dstIntermediates,
             [](PatternRewriter &rw, Location loc, Value dst,
                const CopyInfoMap &ci, bool disableL1Acc) {
               dataCopyGenerate(rw, loc, dst, ci, disableL1Acc);

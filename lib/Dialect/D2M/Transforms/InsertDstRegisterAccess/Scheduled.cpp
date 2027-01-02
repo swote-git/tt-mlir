@@ -31,13 +31,16 @@ using namespace detail;
 // Scheduled-only: DST access collection (stack allocator)
 // ---------------------------------------------------------------------------
 
+// With `overflowed` set, running out of DST slices is reported there instead of
+// asserting (the collection is then unusable).
 static DstAccessCollection
 collectDstAccessesScheduled(GenericOp op, Region &region,
                             Operation *outermostInnerComputeLoop,
-                            unsigned dstCapacity) {
+                            unsigned dstCapacity, bool *overflowed = nullptr) {
   splitSharedCBLoads(region);
   CopyInfoMap copyInfos;
   DstSliceAllocator dstAllocator(dstCapacity);
+  dstAllocator.setSoftOverflow(overflowed != nullptr);
   DstIntermediatesMap dstIntermediates;
   region.walk<WalkOrder::PreOrder>([&](OperandLoadStoreRegisterOpInterface
                                            computeOp) {
@@ -221,6 +224,9 @@ collectDstAccessesScheduled(GenericOp op, Region &region,
     iter->second.record(store, dstSlice, ArrayRef<Value>{});
   });
 
+  if (overflowed) {
+    *overflowed = dstAllocator.overflowed();
+  }
   return {copyInfos, dstIntermediates};
 }
 
@@ -331,8 +337,29 @@ struct D2MInsertDstRegisterAccessScheduledRewriter final
             disableL1Acc || !hasTileMatmul(loopOp) ||
             !allTileMatmulOutputsSupportPackerL1Acc(loopOp);
 
-        auto [copyInfos, dstIntermediates] =
-            collectDstAccessesScheduled(gOp, *loopRegion, loopOp, dstCapacity);
+        // Each slice spans the tiles of the compute loops inside the root
+        // (buildLinearizedDstAccess: slice * volume + linearized IVs), so DST
+        // holds dstCapacity / volume of them. The stack allocator never frees
+        // a slice; when it runs out, an all-parallel body falls back to
+        // liveness-based slices (collectDstAccessesInline).
+        int64_t sliceVolume = 1;
+        loopRegion->walk([&](OperandLoadStoreRegisterOpInterface computeOp) {
+          sliceVolume = std::max(sliceVolume,
+                                 getDstSliceVolume(computeOp, loopOp));
+        });
+        const unsigned sliceCapacity = static_cast<unsigned>(std::max<int64_t>(
+            1, static_cast<int64_t>(dstCapacity) / sliceVolume));
+        bool overflowed = false;
+        auto [copyInfos, dstIntermediates] = collectDstAccessesScheduled(
+            gOp, *loopRegion, loopOp, sliceCapacity,
+            canInlineDstLoads(gOp, *loopRegion) ? &overflowed : nullptr);
+        if (overflowed) {
+          sinkDstOperandLoads(*loopRegion);
+          DstAccessCollection collection =
+              collectDstAccessesInline(*loopRegion, loopOp, sliceCapacity);
+          copyInfos = std::move(collection.copyInfos);
+          dstIntermediates = std::move(collection.dstIntermediates);
+        }
 
         modified |= insertDstRegisterAccessFinalize(
             rewriter, gOp, *loopRegion, dstCapacity, loopOp, disablePackerL1Acc,
