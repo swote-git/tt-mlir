@@ -31,6 +31,7 @@ add_mlir_dialect_library(MLIRD2MTransforms
         InsertSpillAndScratch.cpp
         ScalarizeConstTensors.cpp
         GenerateOuterLoops.cpp
+        SinkReductionEpilogue.cpp
         LowerToExplicitForm.cpp
         LowerMulticastLoads.cpp
         AssignThreads.cpp

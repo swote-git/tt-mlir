@@ -554,4 +554,60 @@ module {
     }
     return
   }
+
+  // Test 11: Workload is weighted by trip count. The two loads run every step
+  // of a 4-trip loop while the store runs once after it (e.g. a reduction
+  // output stored after the reduction loop), so the loads must go to different
+  // threads and the store joins one of them. Counting ops alone ties all three
+  // CBs, which can put both loads on one thread.
+  // CHECK-LABEL: func.func @test_loads_in_loop_store_after_loop
+  func.func @test_loads_in_loop_store_after_loop(%arg0: memref<2x4x2x4x!ttcore.tile<32x32, f32>, #ttcore.view<4>, #dram>,
+                                                 %arg1: memref<2x4x2x4x!ttcore.tile<32x32, f32>, #ttcore.view<4>, #dram>,
+                                                 %arg2: memref<2x4x2x4x!ttcore.tile<32x32, f32>, #ttcore.view<4>, #dram>) {
+    // CHECK: d2m.generic
+    // CHECK-SAME: threads = [#d2m.thread<datamovement, dm_core = 0>, #d2m.thread<datamovement, dm_core = 1>, #d2m.thread<compute>]
+    d2m.generic {block_factors = [], grid = #ttcore.grid<2x4>, indexing_maps = [], iterator_types = [], threads = [#d2m.thread<datamovement>, #d2m.thread<compute>]}
+        ins(%arg0, %arg1 : memref<2x4x2x4x!ttcore.tile<32x32, f32>, #ttcore.view<4>, #dram>, memref<2x4x2x4x!ttcore.tile<32x32, f32>, #ttcore.view<4>, #dram>)
+        outs(%arg2 : memref<2x4x2x4x!ttcore.tile<32x32, f32>, #ttcore.view<4>, #dram>)  {
+    ^datamovement0:
+      %cb0 = d2m.get_cb(0) : !d2m.cb<memref<2x4x!ttcore.tile<32x32, f32>, #l1>>
+      %cb1 = d2m.get_cb(1) : !d2m.cb<memref<2x4x!ttcore.tile<32x32, f32>, #l1>>
+      %cb2 = d2m.get_cb(2) : !d2m.cb<memref<2x4x!ttcore.tile<32x32, f32>, #l1>>
+      // cb0 and cb1 weigh 4 each, cb2 weighs 1:
+      // cb0 -> thread0, cb1 -> thread1, cb2 -> thread0.
+      // CHECK: d2m.remote_load %arg0{{.*}}into %{{.*}}
+      // CHECK-NOT: d2m.remote_load %arg1
+      // CHECK: d2m.remote_store %arg2{{.*}}from %{{.*}}
+      // CHECK: }, {
+      // CHECK: d2m.remote_load %arg1{{.*}}into %{{.*}}
+      // CHECK-NOT: d2m.remote_load %arg0
+      // CHECK-NOT: d2m.remote_store
+      // CHECK: }, {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %core0 = d2m.core_index(0) : index
+      %core1 = d2m.core_index(1) : index
+      scf.for %arg3 = %c0 to %c4 step %c1 {
+        %0 = arith.addi %core1, %arg3 : index
+        d2m.remote_load %arg0[%core0, %0] into %cb0 : memref<2x4x2x4x!ttcore.tile<32x32, f32>, #ttcore.view<4>, #dram> into !d2m.cb<memref<2x4x!ttcore.tile<32x32, f32>, #l1>>
+        d2m.remote_load %arg1[%0, %core1] into %cb1 : memref<2x4x2x4x!ttcore.tile<32x32, f32>, #ttcore.view<4>, #dram> into !d2m.cb<memref<2x4x!ttcore.tile<32x32, f32>, #l1>>
+      } {d2m.blocking_loop = 0}
+      d2m.remote_store %arg2[%core0, %core1] from %cb2 : memref<2x4x2x4x!ttcore.tile<32x32, f32>, #ttcore.view<4>, #dram> from !d2m.cb<memref<2x4x!ttcore.tile<32x32, f32>, #l1>>
+    }, {
+    ^compute0:
+      %cb0 = d2m.get_cb(0) : !d2m.cb<memref<2x4x!ttcore.tile<32x32, f32>, #l1>>
+      %cb1 = d2m.get_cb(1) : !d2m.cb<memref<2x4x!ttcore.tile<32x32, f32>, #l1>>
+      %cb2 = d2m.get_cb(2) : !d2m.cb<memref<2x4x!ttcore.tile<32x32, f32>, #l1>>
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %2 = d2m.reserve %cb2 : <memref<2x4x!ttcore.tile<32x32, f32>, #l1>> -> memref<2x4x!ttcore.tile<32x32, f32>, #l1>
+      scf.for %arg3 = %c0 to %c4 step %c1 {
+        %0 = d2m.wait %cb0 : <memref<2x4x!ttcore.tile<32x32, f32>, #l1>> -> memref<2x4x!ttcore.tile<32x32, f32>, #l1>
+        %1 = d2m.wait %cb1 : <memref<2x4x!ttcore.tile<32x32, f32>, #l1>> -> memref<2x4x!ttcore.tile<32x32, f32>, #l1>
+      } {d2m.blocking_loop = 0}
+    }
+    return
+  }
 }

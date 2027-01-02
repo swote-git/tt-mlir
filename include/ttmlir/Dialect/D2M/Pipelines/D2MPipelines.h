@@ -71,6 +71,20 @@ struct D2MPipelineOptions : public PassPipelineOptions<D2MPipelineOptions> {
           "reduction d2m.generic consumer (single reduction dim)."),
       llvm::cl::init(false)};
 
+  Option<bool> enableMatmulEpilogueFusion{
+      *this, "enable-matmul-epilogue-fusion",
+      llvm::cl::desc(
+          "Enable fusion of an elementwise d2m.generic consumer into the "
+          "tile_matmul reduction d2m.generic that produces its input."),
+      llvm::cl::init(false)};
+
+  Option<bool> enableReductionStoreSinking{
+      *this, "enable-reduction-store-sinking",
+      llvm::cl::desc(
+          "Store the output of a reduction d2m.generic (e.g. a matmul) once "
+          "after the reduction loop instead of once per reduction step."),
+      llvm::cl::init(false)};
+
   ListOption<int64_t> matmulInterchange{
       *this, "matmul-interchange",
       llvm::cl::desc(

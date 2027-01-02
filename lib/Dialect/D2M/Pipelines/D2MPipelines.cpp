@@ -125,10 +125,13 @@ void createD2MFrontendPipeline(OpPassManager &pm,
   pm.addPass(d2m::createD2MLowerToLayout());
   pm.addPass(d2m::createD2MMaterializeViewReturns());
 
-  if (options.enableElementwiseFusion || options.enableEltwiseReductionFusion) {
+  if (options.enableElementwiseFusion || options.enableEltwiseReductionFusion ||
+      options.enableMatmulEpilogueFusion) {
     d2m::D2MGenericFusionOptions fusionOptions;
     fusionOptions.enableEltwiseReductionFusion =
         options.enableEltwiseReductionFusion;
+    fusionOptions.enableMatmulEpilogueFusion =
+        options.enableMatmulEpilogueFusion;
     pm.addPass(d2m::createD2MGenericFusion(fusionOptions));
   }
   pm.addPass(mlir::createCanonicalizerPass());
@@ -145,6 +148,14 @@ void createD2MFrontendPipeline(OpPassManager &pm,
 
   // After GenerateOuterLoops, all generic ops are in Affine Blocked form.
   pm.addPass(d2m::createD2MGenerateOuterLoops());
+  if (options.enableMatmulEpilogueFusion ||
+      options.enableReductionStoreSinking) {
+    // Run a fused epilogue, and store the output, once after the reduction
+    // loop rather than once per reduction step.
+    d2m::D2MSinkReductionEpilogueOptions sinkOptions;
+    sinkOptions.sinkPlainStores = options.enableReductionStoreSinking;
+    pm.addPass(d2m::createD2MSinkReductionEpilogue(sinkOptions));
+  }
   d2m::D2MDecomposeMaskingOptions decomposeMaskingOptions;
   { decomposeMaskingOptions.numStreamBuffers = options.numStreamBuffers; }
   pm.addPass(d2m::createD2MDecomposeMasking(decomposeMaskingOptions));

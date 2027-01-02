@@ -62,13 +62,18 @@ def D2MGenericFusion : Pass<"d2m-generic-fusion", "::mlir::ModuleOp"> {
     `d2m.generic` with tensor semantics and matching device attributes (grid,
     threads, block_factors). Elementwise->elementwise fusion is always enabled;
     elementwise->reduction fusion (single reduction dim) is opt-in via
-    `enable-eltwise-reduction-fusion`. The pass is intended to run
-    pre-bufferization to reduce intermediary tensors and improve locality.
+    `enable-eltwise-reduction-fusion`. Matmul epilogue fusion (an elementwise
+    consumer of a tile_matmul reduction generic, fused into the matmul's
+    iteration space) is opt-in via `enable-matmul-epilogue-fusion`. The pass is
+    intended to run pre-bufferization to reduce intermediary tensors and
+    improve locality.
   }];
 
   list<Option> options = [
     Option<"enableEltwiseReductionFusion", "enable-eltwise-reduction-fusion", "bool", "false",
            "Enable fusion of an elementwise d2m.generic producer into a reduction d2m.generic consumer (single reduction dim).">,
+    Option<"enableMatmulEpilogueFusion", "enable-matmul-epilogue-fusion", "bool", "false",
+           "Enable fusion of an elementwise d2m.generic consumer into the tile_matmul reduction d2m.generic that produces its input (matmul epilogue).">,
   ];
 
   let dependentDialects = [
@@ -1061,6 +1066,53 @@ def D2MGenerateOuterLoops : Pass<"d2m-generate-outer-loops", "::mlir::ModuleOp">
   let dependentDialects = ["::mlir::tt::d2m::D2MDialect",
                            "::mlir::affine::AffineDialect",
                            "::mlir::arith::ArithDialect"];
+}
+
+def D2MSinkReductionEpilogue : Pass<"d2m-sink-reduction-epilogue", "::mlir::ModuleOp"> {
+  let summary = "Move a fused reduction epilogue out of the reduction loop.";
+  let description = [{
+    Runs after d2m-generate-outer-loops on generics that carry a reduction
+    (e.g. a tile_matmul generic with a fused elementwise epilogue from
+    d2m-generic-fusion's enable-matmul-epilogue-fusion). In such a generic the
+    reduction loop body is
+
+      remote_loads (per reduction step)
+      linalg.generic {reduction} -> %acc     // e.g. tile_matmul, packer L1-acc
+      linalg.generic {parallel} %acc -> %out // epilogue
+      remote_store %out
+
+    so the epilogue runs, and the output is stored, once per reduction step
+    even though only the last step's value is observable. This pass moves the
+    tail that follows the last reduction linalg.generic (the epilogue compute,
+    loads of epilogue operands such as a bias, index arithmetic and the output
+    remote_store) after the reduction loop, hoisting what it shares with the
+    loop body (the %acc buffer, index constants) in front of the loop:
+
+      for k { remote_loads; linalg.generic {reduction} -> %acc }
+      linalg.generic {parallel} %acc -> %out
+      remote_store %out
+
+    Only reductions whose linalg.generic contains a d2m.tile_matmul are
+    handled; they accumulate in place across the loop (packer L1
+    accumulation). A tail is moved only if it contains a parallel
+    linalg.generic, does not
+    use the reduction induction variable (so every load and store in it is
+    invariant across reduction steps), and the loop-body values it reads are
+    argument-free memref.alloc results or results of side-effect-free ops
+    whose operands are defined outside the loop. Reduction generics without
+    an epilogue are left unchanged unless sink-plain-stores is set; then a
+    tail that only stores the reduction output is moved as well.
+
+    The output is then stored once instead of once per reduction step, and
+    the epilogue packs after the packer L1-accumulation reset that follows
+    the reduction loop.
+  }];
+  list<Option> options = [
+    Option<"sinkPlainStores", "sink-plain-stores", "bool", "false",
+           "Also move the output remote_store of a reduction without an epilogue (e.g. a plain matmul) after the reduction loop, so the output is stored once.">,
+  ];
+  let dependentDialects = ["::mlir::tt::d2m::D2MDialect",
+                           "::mlir::affine::AffineDialect"];
 }
 
 def D2MLowerToExplicitForm : Pass<"d2m-generic-lower-to-explicit-form", "::mlir::ModuleOp"> {

@@ -1865,6 +1865,21 @@ bool insertDstRegisterAccessFinalize(
   // Insert optional L1 accumulation guard.
   if (!disableL1Acc) {
     insertPackerL1AccGuard(rewriter, loc, acquireDst, l1AccLoopIV);
+  } else if (!hasTileMatmul(outermostInnerComputeLoop
+                                ? outermostInnerComputeLoop
+                                : region.getParentOp()) &&
+             hasTileMatmul(gOp.getOperation()) &&
+             findClosestReductionLoopIVForL1Acc(acquireDst.getOperation(),
+                                                copyInfos)) {
+    // Packer L1-acc is sticky. A compute region that does not reduce (e.g. an
+    // elementwise epilogue fused after a tile_matmul in the same reduction
+    // loop body) would otherwise inherit the matmul region's L1-acc enable and
+    // accumulate its own output across reduction iterations. Such a region
+    // must overwrite its output, so turn L1-acc off before it packs.
+    rewriter.setInsertionPointAfter(acquireDst);
+    Value disableFlag = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getI32Type(), rewriter.getI32IntegerAttr(0));
+    rewriter.create<SetL1AccumulateOp>(loc, disableFlag);
   }
 
   // Fix intermediate DST results.

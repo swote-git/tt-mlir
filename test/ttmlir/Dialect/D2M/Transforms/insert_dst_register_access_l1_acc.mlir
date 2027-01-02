@@ -22,6 +22,11 @@
 //    NOT be enabled. Using the outermost loop unconditionally is
 //    incorrect for cases like batched matmuls where the outermost loop
 //    is parallel.
+//
+// 4. `matmul_epilogue_in_reduction_loop`: an elementwise region that follows
+//    the tile_matmul region inside the same K-block loop (a fused matmul
+//    epilogue) must overwrite its output, so it explicitly disables the
+//    sticky packer L1-acc that the matmul region enabled.
 
 #l1_ = #ttcore.memory_space<l1>
 #dst_ = #ttcore.memory_space<dst>
@@ -170,4 +175,62 @@ module {
     return
   }
   // CHECK-NOT: d2m.set_l1_accumulate
+
+  // CHECK-LABEL: func.func @matmul_epilogue_in_reduction_loop
+  // CHECK:       %[[ZERO:.*]] = arith.constant 0 : i32
+  // CHECK:       scf.for %[[K_BLOCK:.*]] = %c0
+  // CHECK:         d2m.acquire_dst()
+  // CHECK:         %[[NOT_FIRST:.*]] = arith.cmpi ne, %[[K_BLOCK]], %c0
+  // CHECK:         %[[L1_ACC_FLAG:.*]] = arith.extui %[[NOT_FIRST]] : i1 to i32
+  // CHECK:         d2m.set_l1_accumulate(%[[L1_ACC_FLAG]])
+  // CHECK:         "d2m.tile_matmul"
+  // The epilogue region turns L1-acc off right after its own acquire_dst.
+  // CHECK:         d2m.acquire_dst()
+  // CHECK-NEXT:    d2m.set_l1_accumulate(%[[ZERO]])
+  // CHECK:         "d2m.tile_relu"
+  func.func @matmul_epilogue_in_reduction_loop(
+      %in0: memref<1x1x4x4x!ttcore.tile<32x32, f16>, #ttcore.shard<8192x2048, 1>, #l1_>,
+      %in1: memref<1x1x4x2x!ttcore.tile<32x32, f16>, #ttcore.shard<4096x2048, 1>, #l1_>,
+      %acc0: memref<1x1x2x2x!ttcore.tile<32x32, f16>, #ttcore.shard<2048x2048, 1>, #l1_>,
+      %out0: memref<1x1x2x2x!ttcore.tile<32x32, f16>, #ttcore.shard<2048x2048, 1>, #l1_>) {
+    d2m.generic {block_factors = [], grid = #ttcore.grid<1x1>, indexing_maps = [], iterator_types = [], threads = [#d2m.thread<unified>]}
+        ins(%in0, %in1, %acc0 : memref<1x1x4x4x!ttcore.tile<32x32, f16>, #ttcore.shard<8192x2048, 1>, #l1_>, memref<1x1x4x2x!ttcore.tile<32x32, f16>, #ttcore.shard<4096x2048, 1>, #l1_>, memref<1x1x2x2x!ttcore.tile<32x32, f16>, #ttcore.shard<2048x2048, 1>, #l1_>)
+        outs(%out0 : memref<1x1x2x2x!ttcore.tile<32x32, f16>, #ttcore.shard<2048x2048, 1>, #l1_>) {
+    ^unified0:
+      %cb0_raw = d2m.get_cb(0) : !d2m.cb<memref<4x4x!ttcore.tile<32x32, f16>, #l1_>>
+      %cb1_raw = d2m.get_cb(1) : !d2m.cb<memref<4x2x!ttcore.tile<32x32, f16>, #l1_>>
+      %cb2_raw = d2m.get_cb(2) : !d2m.cb<memref<2x2x!ttcore.tile<32x32, f16>, #l1_>>
+      %cb3_raw = d2m.get_cb(3) : !d2m.cb<memref<2x2x!ttcore.tile<32x32, f16>, #l1_>>
+      %cb0 = d2m.wait %cb0_raw : !d2m.cb<memref<4x4x!ttcore.tile<32x32, f16>, #l1_>> -> memref<4x4x!ttcore.tile<32x32, f16>, #l1_>
+      %cb1 = d2m.wait %cb1_raw : !d2m.cb<memref<4x2x!ttcore.tile<32x32, f16>, #l1_>> -> memref<4x2x!ttcore.tile<32x32, f16>, #l1_>
+      %cb2 = d2m.reserve %cb2_raw : !d2m.cb<memref<2x2x!ttcore.tile<32x32, f16>, #l1_>> -> memref<2x2x!ttcore.tile<32x32, f16>, #l1_>
+      %cb3 = d2m.reserve %cb3_raw : !d2m.cb<memref<2x2x!ttcore.tile<32x32, f16>, #l1_>> -> memref<2x2x!ttcore.tile<32x32, f16>, #l1_>
+      %c0 = arith.constant 0 : index
+      %c2 = arith.constant 2 : index
+      %c4 = arith.constant 4 : index
+      scf.for %k_block = %c0 to %c4 step %c2 {
+        %sv0 = memref.subview %cb0[%c0, %k_block] [2, 2] [1, 1] : memref<4x4x!ttcore.tile<32x32, f16>, #l1_> to memref<2x2x!ttcore.tile<32x32, f16>, strided<[4, 1], offset: ?>, #l1_>
+        %sv1 = memref.subview %cb1[%k_block, %c0] [2, 2] [1, 1] : memref<4x2x!ttcore.tile<32x32, f16>, #l1_> to memref<2x2x!ttcore.tile<32x32, f16>, strided<[2, 1], offset: ?>, #l1_>
+        affine.for %i = 0 to 2 {
+          affine.for %j = 0 to 2 {
+            affine.for %k = 0 to 2 {
+              %a = affine.load %sv0[%i, %k] : memref<2x2x!ttcore.tile<32x32, f16>, strided<[4, 1], offset: ?>, #l1_>
+              %b = affine.load %sv1[%k, %j] : memref<2x2x!ttcore.tile<32x32, f16>, strided<[2, 1], offset: ?>, #l1_>
+              %c = affine.load %cb2[%i, %j] : memref<2x2x!ttcore.tile<32x32, f16>, #l1_>
+              %r = "d2m.tile_matmul"(%a, %b, %c) : (!ttcore.tile<32x32, f16>, !ttcore.tile<32x32, f16>, !ttcore.tile<32x32, f16>) -> !ttcore.tile<32x32, f16>
+              affine.store %r, %cb2[%i, %j] : memref<2x2x!ttcore.tile<32x32, f16>, #l1_>
+            }
+          }
+        } {d2m.linalg_root}
+        affine.for %i = 0 to 2 {
+          affine.for %j = 0 to 2 {
+            %x = affine.load %cb2[%i, %j] : memref<2x2x!ttcore.tile<32x32, f16>, #l1_>
+            %y = "d2m.tile_relu"(%x) : (!ttcore.tile<32x32, f16>) -> !ttcore.tile<32x32, f16>
+            affine.store %y, %cb3[%i, %j] : memref<2x2x!ttcore.tile<32x32, f16>, #l1_>
+          }
+        } {d2m.linalg_root}
+      }
+    }
+    return
+  }
 }

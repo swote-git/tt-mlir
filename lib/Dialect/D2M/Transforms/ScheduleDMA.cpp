@@ -12,6 +12,7 @@
 #include "ttmlir/Dialect/TTCore/IR/Utils.h"
 
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
@@ -27,7 +28,8 @@ struct DMAThreadAssignment {
   // Set of CB indices (generic operand indices) assigned to this thread.
   DenseSet<unsigned> assignedCBs;
 
-  // Estimated workload for this thread (number of DMA ops).
+  // Estimated workload for this thread (DMA ops weighted by how many times
+  // they execute, see getDMAOpWeight).
   size_t workload = 0;
 
   // Assigned hardware DM core.
@@ -50,6 +52,30 @@ collectDMAOps(Block *block,
       dmaOps.push_back({&op, dmaOp.getCBPort()});
     }
   }
+}
+
+// How many times a DMA op runs per generic invocation: the product of the
+// static trip counts of the scf.for loops around it inside the datamovement
+// region (a loop with non-constant bounds counts once). A load issued every
+// reduction step thus outweighs an output store issued once after the
+// reduction loop.
+static size_t getDMAOpWeight(Operation *op, Block *regionBlock) {
+  size_t weight = 1;
+  for (Operation *parent = op->getParentOp();
+       parent && parent != regionBlock->getParentOp();
+       parent = parent->getParentOp()) {
+    auto forOp = mlir::dyn_cast<scf::ForOp>(parent);
+    if (!forOp) {
+      continue;
+    }
+    std::optional<int64_t> lb = getConstantIntValue(forOp.getLowerBound());
+    std::optional<int64_t> ub = getConstantIntValue(forOp.getUpperBound());
+    std::optional<int64_t> step = getConstantIntValue(forOp.getStep());
+    if (lb && ub && step && *step > 0 && *ub > *lb) {
+      weight *= static_cast<size_t>((*ub - *lb + *step - 1) / *step);
+    }
+  }
+  return weight;
 }
 
 // Score for deciding which thread gets which NoC.
@@ -267,10 +293,10 @@ public:
       return failure();
     }
 
-    // Count workload per CB.
+    // Count workload per CB, weighting each DMA op by its trip count.
     DenseMap<unsigned, size_t> cbWorkloads;
     for (const auto &[op, cbIdx] : dmaOps) {
-      cbWorkloads[cbIdx]++;
+      cbWorkloads[cbIdx] += getDMAOpWeight(op, dmBlock);
     }
 
     // Determine number of threads to use.
