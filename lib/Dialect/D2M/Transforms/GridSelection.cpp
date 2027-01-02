@@ -143,7 +143,8 @@ static RankedTensorType gridAdjustedType(const OperandGridInfo &info,
                                          RankedTensorType oldType,
                                          bool ttnnMode) {
   return utils::tensorWithOptimalGrid(oldType, ttnnMode, info.selectedGrid,
-                                      info.paddingTileShape);
+                                      info.paddingTileShape,
+                                      info.dimAlignmentOverrides);
 }
 
 static llvm::SmallVector<int64_t>
@@ -162,18 +163,25 @@ getScalarBridgePaddingTileShape(d2m::ToLayoutOp toLayoutOp,
 // Update a ToLayoutOp and its associated EmptyOp to use a specified grid by
 // recreating the MetalLayoutAttr with the given grid and proper dimension
 // alignments.
+//
+// `dimAlignmentOverrides` (see OperandGridInfo) pins the padding of some dims;
+// the ToLayoutOp is rewritten for it even when the grid stays the same.
 static void
 optimizeToLayoutGrid(d2m::ToLayoutOp toLayoutOp, ArrayRef<int64_t> targetGrid,
                      const EffectiveTargetGridRange &effectiveTargetGridRange,
                      bool ttnnMode, ArrayRef<int64_t> optimalGrid,
+                     ArrayRef<int64_t> dimAlignmentOverrides,
                      OpBuilder &builder) {
   auto emptyOp = toLayoutOp.getOutput().getDefiningOp<d2m::EmptyOp>();
   if (!emptyOp) {
     return;
   }
 
+  const bool pinned = llvm::any_of(dimAlignmentOverrides,
+                                   [](int64_t override) { return override; });
   auto emptyType = mlir::cast<mlir::RankedTensorType>(emptyOp.getType());
-  if (emptyType.getShape().take_front(2) == llvm::ArrayRef(optimalGrid)) {
+  if (!pinned &&
+      emptyType.getShape().take_front(2) == llvm::ArrayRef(optimalGrid)) {
     return;
   }
 
@@ -192,7 +200,7 @@ optimizeToLayoutGrid(d2m::ToLayoutOp toLayoutOp, ArrayRef<int64_t> targetGrid,
     }
   }
 
-  if (!needsOptimization) {
+  if (!needsOptimization && !pinned) {
     // A selected 1x1 grid does not require producer-side redistribution.
     // In non-origin spatial regions, offset-aware mapping is materialized on
     // the output path: applyEmptyOpUpdate updates the outs EmptyOp VGM, and
@@ -202,8 +210,12 @@ optimizeToLayoutGrid(d2m::ToLayoutOp toLayoutOp, ArrayRef<int64_t> targetGrid,
 
   llvm::SmallVector<int64_t> paddingTileShape =
       getScalarBridgePaddingTileShape(toLayoutOp, outputType);
-  RankedTensorType newTensorType = utils::tensorWithOptimalGrid(
-      outputType, ttnnMode, optimalGrid, paddingTileShape);
+  RankedTensorType newTensorType =
+      utils::tensorWithOptimalGrid(outputType, ttnnMode, optimalGrid,
+                                   paddingTileShape, dimAlignmentOverrides);
+  if (newTensorType == emptyType) {
+    return;
+  }
   builder.setInsertionPoint(emptyOp);
 
   // VGM is NOT propagated from the to_layout's input here — the output EmptyOp
@@ -355,7 +367,8 @@ applyToLayoutUpdate(const OperandGridInfo &info,
                     bool ttnnMode, OpBuilder &builder) {
   auto toLayoutOp = info.getLiveOperand().getDefiningOp<d2m::ToLayoutOp>();
   optimizeToLayoutGrid(toLayoutOp, info.targetGrid, effectiveTargetGridRange,
-                       ttnnMode, info.selectedGrid, builder);
+                       ttnnMode, info.selectedGrid, info.dimAlignmentOverrides,
+                       builder);
 }
 
 static void applyBehindViewToLayoutUpdate(
@@ -366,7 +379,8 @@ static void applyBehindViewToLayoutUpdate(
       utils::getToLayoutProducerBehindViews(info.getLiveOperand());
   TT_assert(toLayoutOp);
   optimizeToLayoutGrid(toLayoutOp, info.targetGrid, effectiveTargetGridRange,
-                       ttnnMode, info.viewSourceGrid, builder);
+                       ttnnMode, info.viewSourceGrid,
+                       /*dimAlignmentOverrides=*/{}, builder);
 }
 
 static void
@@ -380,12 +394,14 @@ applyMaskUpdate(const OperandGridInfo &info,
 
   if (auto toLayoutOp = maskOp.getInput().getDefiningOp<d2m::ToLayoutOp>()) {
     optimizeToLayoutGrid(toLayoutOp, info.targetGrid, effectiveTargetGridRange,
-                         ttnnMode, info.selectedGrid, builder);
+                         ttnnMode, info.selectedGrid,
+                         info.dimAlignmentOverrides, builder);
   } else if (auto view = maskOp.getInput().getDefiningOp<d2m::ViewLayoutOp>()) {
     if (auto toLayoutOp = view.getInput().getDefiningOp<d2m::ToLayoutOp>()) {
       optimizeToLayoutGrid(toLayoutOp, info.targetGrid,
                            effectiveTargetGridRange, ttnnMode,
-                           info.selectedGrid, builder);
+                           info.selectedGrid, /*dimAlignmentOverrides=*/{},
+                           builder);
     }
   }
 
