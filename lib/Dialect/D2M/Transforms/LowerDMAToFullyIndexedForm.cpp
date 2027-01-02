@@ -249,6 +249,21 @@ static size_t calculateCoalescingFactorWithFallback(
   bool shouldFallbackToSampling =
       analyticalChunkSize <= coalescingFactorSamplingFallbackThreshold;
 
+  // The analytical method bounds each map result separately, so it misses
+  // runs that carry from one result into the next, such as a convolution
+  // window over consecutive pixels of a channels-last row (C elements per
+  // result, KW * C contiguous). When it splits the innermost shard dim, refine
+  // it by sampling if that is affordable: sampling checks every run, so its
+  // factor is exact.
+  static constexpr int64_t maxRefiningSampleVolume = int64_t{1} << 24;
+  if (!shouldFallbackToSampling && !debugCoalescingInference &&
+      !shardShape.empty() &&
+      static_cast<int64_t>(coalescingFactor) < shardShape.back() &&
+      ttmlir::utils::volume<int64_t>(fullShape) <= maxRefiningSampleVolume) {
+    return ttmlir::utils::calculateCoalescingFactor(
+        memoryMap, fullShape, elemSizeBytes, gridShape.size());
+  }
+
   if (shouldFallbackToSampling || debugCoalescingInference) {
     if (shouldFallbackToSampling) {
       llvm::dbgs() << "Analytical coalescing factor below threshold, "
