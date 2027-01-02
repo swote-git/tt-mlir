@@ -212,9 +212,34 @@ struct ConvertD2MToTTKernel
           funcOp.getLoc(), fabricConnectionManager);
     }
 
+    // Record the DST width that InsertDstRegisterAccess chose, so that host-side
+    // lowering configures fp32_dest_acc_en to match. The generic's operand
+    // types are not enough: a 32-bit value can live only in a CB that the
+    // generic allocates itself, e.g. the f32 accumulator of a fused matmul
+    // epilogue with bf16 operands.
+    bool has32BitDst = false;
+    funcOp.walk([&](d2m::AcquireDstOp acquireDst) {
+      Type elementType =
+          mlir::cast<MemRefType>(acquireDst.getType()).getElementType();
+      if (auto tileType = mlir::dyn_cast<ttcore::TileType>(elementType)) {
+        elementType = tileType.getElementType();
+      }
+      if (ttcore::getNumberOfBits(ttcore::elementTypeToDataType(elementType)) >=
+          32) {
+        has32BitDst = true;
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+
     if (failed(applyFullConversion(funcOp, target, std::move(patterns)))) {
       signalPassFailure();
       return;
+    }
+
+    if (has32BitDst) {
+      funcOp->setAttr(ttkernel::kFp32DestAccAttrName,
+                      UnitAttr::get(funcOp.getContext()));
     }
 
     // The d2m.thread attr is kept until the end of this pass, when body

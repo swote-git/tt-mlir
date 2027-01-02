@@ -144,6 +144,14 @@ public:
             fp32DestAccum = true;
           }
         }
+        // Also follow the DST width chosen during D2M lowering. It covers
+        // 32-bit values that never appear as a generic operand, e.g. the f32
+        // accumulator of a fused matmul epilogue with bf16 operands.
+        if (auto kernelFunc = symbolTable_->lookup<func::FuncOp>(
+                thread.getKernelSymbol().getRootReference());
+            kernelFunc && kernelFunc->hasAttr(ttkernel::kFp32DestAccAttrName)) {
+          fp32DestAccum = true;
+        }
         // This must stay in-sync with ChipDescAttr::getDstLogicalSizeTiles().
         constexpr bool dstFullSyncEn = false;
         // Enable fp32 unpack mode for typecast kernels.
