@@ -1046,15 +1046,18 @@ public:
 
       // Must have only 1 MatmulInit op per kernel, so we always insert at
       // beginning of the func, and only if no MatmulInit already exists.
+      const int32_t transposeB =
+          op->hasAttr(d2m::TileMatmulOp::kTransposeBAttrName) ? 1 : 0;
       if (!hasMatmulInit(func)) {
         setInsertionPointToFuncStart(rewriter, func, op);
-        auto transposeInit = intConstant<int32_t>(rewriter, op->getLoc(), 0);
+        auto transposeInit =
+            intConstant<int32_t>(rewriter, op->getLoc(), transposeB);
         rewriter.create<ttkernel::MatmulInitOp>(op->getLoc(), cbA, cbB, outCB,
                                                 transposeInit);
       }
 
       rewriter.setInsertionPoint(insertionPoint->getBlock(), insertionPoint);
-      auto transpose = intConstant<int32_t>(rewriter, op->getLoc(), 0);
+      auto transpose = intConstant<int32_t>(rewriter, op->getLoc(), transposeB);
       rewriter.create<ttkernel::MatmulInitShortOp>(op->getLoc(), cbA, cbB,
                                                    transpose);
       rewriter.create<ttkernel::MatmulTilesOp>(op->getLoc(), cbA, cbB,

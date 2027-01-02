@@ -1015,6 +1015,10 @@ def D2M_TileMatmulOp : D2M_GenericRegionComputeOp<"tile_matmul"> {
   let results = (outs TTCore_Tile:$result);
 
   let extraClassDeclaration = [{
+    // Set by D2MInsertTileMatmulBlock on a raw tile_matmul whose B tiles are
+    // laid out (N, K); the TTKernel lowering transposes them.
+    static constexpr llvm::StringLiteral kTransposeBAttrName =
+        "d2m.transpose_b";
     mlir::SmallVector<int64_t> getOperandsLoadFromDstRegister() {
       return {2};
     }

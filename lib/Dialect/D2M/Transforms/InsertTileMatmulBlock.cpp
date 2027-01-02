@@ -25,6 +25,11 @@ static bool canReplaceWithMatmulBlock(ShapedType shapedType) {
   return shapedType.getRank() == 2;
 }
 
+// A raw tile_matmul does not carry a transpose attribute, so a transposed B
+// inferred from its loads is recorded as a discardable attribute that
+// D2MToTTKernel turns into the transpose flag of mm_init/mm_init_short.
+static void markTransposeB(d2m::TileMatmulOp matmulOp);
+
 static d2m::TileMatmulOp findTileMatmul(Operation *op) {
   d2m::TileMatmulOp result = nullptr;
   op->walk([&](d2m::TileMatmulOp matmulOp) {
@@ -64,12 +69,21 @@ static bool inferTransposeB(d2m::TileMatmulOp matmulOp) {
     return false;
   }
 
-  // Linalg matmul iteration space is (M, N, K).  A is indexed as (M, K).
-  // If B's second index also uses K, the source block is laid out as (N, K)
-  // and the block-level matmul must set transpose_b=true.
-  Value aKIndex = getDirectAffineIndexOperand(aLoad, 1);
-  Value bSecondIndex = getDirectAffineIndexOperand(bLoad, 1);
-  return aKIndex && bSecondIndex == aKIndex;
+  // Linalg matmul iteration space is (batch..., M, N, K).  A is indexed as
+  // (batch..., M, K). If B's last index also uses K, the source block is laid
+  // out as (batch..., N, K) and the block-level matmul must set
+  // transpose_b=true. Compare the last indices: with batch dims, index 1 is
+  // M (A) and N or K (B), not K.
+  Value aKIndex = getDirectAffineIndexOperand(aLoad, aType.getRank() - 1);
+  Value bLastIndex = getDirectAffineIndexOperand(bLoad, bType.getRank() - 1);
+  return aKIndex && bLastIndex == aKIndex;
+}
+
+static void markTransposeB(d2m::TileMatmulOp matmulOp) {
+  if (inferTransposeB(matmulOp)) {
+    matmulOp->setAttr(d2m::TileMatmulOp::kTransposeBAttrName,
+                      UnitAttr::get(matmulOp->getContext()));
+  }
 }
 
 // Trace a tile_matmul operand back through its defining affine.load to find
@@ -201,9 +215,8 @@ public:
     ModuleOp moduleOp = getOperation();
 
     if (useTileMatmul) {
-      if (failed(rejectUnsupportedTransposedTileMatmul(moduleOp))) {
-        signalPassFailure();
-      }
+      moduleOp->walk(
+          [&](d2m::TileMatmulOp matmulOp) { markTransposeB(matmulOp); });
       return;
     }
 
@@ -230,20 +243,6 @@ public:
   }
 
 private:
-  LogicalResult rejectUnsupportedTransposedTileMatmul(ModuleOp moduleOp) {
-    LogicalResult result = success();
-    moduleOp->walk([&](d2m::TileMatmulOp matmulOp) {
-      if (!inferTransposeB(matmulOp)) {
-        return WalkResult::advance();
-      }
-      matmulOp->emitOpError()
-          << "transpose_b is only supported by tile_matmul_block lowering";
-      result = failure();
-      return WalkResult::interrupt();
-    });
-    return result;
-  }
-
   LogicalResult processCandidate(affine::AffineForOp computeLoop) {
     d2m::TileMatmulOp matmulOp = findTileMatmul(computeLoop);
     if (!matmulOp) {
@@ -282,6 +281,9 @@ private:
     // Verify that the output shape is eligible for matmul block replacement.
     auto shapedType = mlir::cast<ShapedType>(outputC.getType());
     if (!canReplaceWithMatmulBlock(shapedType)) {
+      // Stays a raw tile_matmul (e.g. batched): its lowering transposes B
+      // tiles when marked.
+      markTransposeB(matmulOp);
       return success();
     }
 
