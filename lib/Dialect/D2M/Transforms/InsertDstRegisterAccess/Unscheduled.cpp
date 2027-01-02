@@ -70,6 +70,20 @@ collectDstAccesses(GenericOp gOp, Region &region,
     remainingUses[computeOp.getOperation()] = useCount;
   });
 
+  // True for ops that read every tile operand from DST (SFPU binary ops), as
+  // opposed to FPU ops reading from CBs or unary ops.
+  auto readsAllTileOperandsFromDst =
+      [](OperandLoadStoreRegisterOpInterface op) {
+        int64_t numTileOperands =
+            llvm::count_if(op->getOperands(), [](Value operand) {
+              return mlir::isa<ttcore::TileType>(operand.getType());
+            });
+        int64_t numDstOperands = llvm::count_if(
+            op.getOperandsLoadFromDstRegister(),
+            [&](int64_t index) { return !op.isScalarOperand(index); });
+        return numTileOperands >= 2 && numDstOperands == numTileOperands;
+      };
+
   auto getInPlaceDstSlice =
       [&](OperandLoadStoreRegisterOpInterface op) -> std::optional<int> {
     for (int64_t operandIdx : op.getOperandsLoadFromDstRegister()) {
@@ -252,6 +266,12 @@ collectDstAccesses(GenericOp gOp, Region &region,
           dstSlice = getReusableOrFallbackDstSlice();
         } else if (numLoads >= 2) {
           dstSlice = getFirstInputDstSlice();
+        } else if (readsAllTileOperandsFromDst(computeOp)) {
+          // An SFPU binary op may write its result over either input: reuse
+          // the slice of the operand copied in for this op, or of an
+          // intermediate whose last use this is, instead of taking a new one.
+          dstSlice = firstInputDstSlice ? *firstInputDstSlice
+                                        : getReusableOrFallbackDstSlice();
         } else {
           dstSlice = static_cast<int>(dstAllocator.allocateOutput());
         }

@@ -83,6 +83,17 @@ void createD2MFrontendPipeline(OpPassManager &pm,
     registerDeviceOptions.meshTopology = llvm::to_vector(options.meshTopology);
   }
   pm.addPass(ttcore::createTTCoreRegisterDevicePass(registerDeviceOptions));
+  // Linalg input (e.g. IREE dispatch bodies): compute goes straight to
+  // d2m.generic, data movement to TTIR ops that the passes below handle. A
+  // no-op for TTIR input.
+  tt::ConvertLinalgToD2MOptions linalgToD2MOptions;
+  {
+    linalgToD2MOptions.defaultInputMemSpace = options.defaultInputMemSpace;
+    linalgToD2MOptions.defaultOutputMemSpace = options.defaultOutputMemSpace;
+    linalgToD2MOptions.enableMulticastInference =
+        options.enableMulticastInference;
+  }
+  pm.addPass(tt::createConvertLinalgToD2MPass(linalgToD2MOptions));
   pm.addPass(ttir::createPredicateTypeAlignment());
   pm.addPass(ttir::createElementTypeNormalization());
   pm.addPass(ttir::createTTIRDecomposeComposites());
