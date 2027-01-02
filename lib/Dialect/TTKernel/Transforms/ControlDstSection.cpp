@@ -10,6 +10,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Support/LLVM.h"
 
@@ -85,6 +86,72 @@ static Operation *parentOpAtBlock(Operation *child, Block *atBlock) {
     assert(parent);
   }
   return parent;
+}
+
+// Returns true if `op` writes the DST register.
+static bool writesDst(Operation *op) {
+  if (op->hasTrait<TTKernelInitOpTrait>()) {
+    return false;
+  }
+  return op->hasTrait<TTKernelFPUOpTrait>() ||
+         op->hasTrait<TTKernelSFPUOpTrait>() ||
+         isa<CopyTileOp, CopyBlockMatmulPartialsOp,
+             ExperimentalFillArangeTileOp, TransposeTileOp>(op);
+}
+
+// unary_bcast_init is a full init. Besides configuring unpack and math for the
+// broadcast, it runs llk_math_pack_sync_init and llk_pack_dest_init, which
+// reset the math and pack DST pointers to the first DST half. A DST write that
+// precedes it in the same section lands in the half the section started in,
+// while the ops after it and the pack use the first half. The pack then reads
+// stale values from the previous section.
+//
+// For each section where a DST write precedes the first unary_bcast_init, run
+// a copy of that init right after tile_regs_acquire. The whole section then
+// starts from the reset state, and the later resets do not move it.
+static void insertSectionStartBcastInits(func::FuncOp func) {
+  DominanceInfo dominance(func);
+  SmallVector<std::pair<Operation *, UnaryBcastInitOp>> inits;
+
+  func.walk([&](TileRegsAcquireOp acquire) {
+    UnaryBcastInitOp firstInit = nullptr;
+    bool sawDstWrite = false;
+    bool sectionEnded = false;
+    for (Operation *it = acquire->getNextNode();
+         it && !firstInit && !sectionEnded; it = it->getNextNode()) {
+      it->walk<WalkOrder::PreOrder>([&](Operation *op) {
+        if (isa<TileRegsAcquireOp, TileRegsCommitOp>(op)) {
+          sectionEnded = true;
+          return WalkResult::interrupt();
+        }
+        if (auto init = dyn_cast<UnaryBcastInitOp>(op)) {
+          firstInit = init;
+          return WalkResult::interrupt();
+        }
+        sawDstWrite |= writesDst(op);
+        return WalkResult::advance();
+      });
+    }
+    if (!firstInit || !sawDstWrite) {
+      return;
+    }
+    if (!llvm::all_of(firstInit->getOperands(), [&](Value operand) {
+          return dominance.properlyDominates(operand, acquire);
+        })) {
+      firstInit.emitWarning(
+          "unary_bcast_init follows a DST write in its DST section, and its "
+          "operands are not available at tile_regs_acquire; the broadcast may "
+          "read stale DST values");
+      return;
+    }
+    inits.emplace_back(acquire, firstInit);
+  });
+
+  OpBuilder builder(func.getContext());
+  for (auto [acquire, init] : inits) {
+    builder.setInsertionPointAfter(acquire);
+    builder.clone(*init);
+  }
 }
 
 // Returns true if a TileRegsCommitOp exists between the most recent
@@ -178,6 +245,8 @@ public:
       builder.setInsertionPointAfter(span.last);
       builder.create<ttkernel::TileRegsReleaseOp>(loc);
     }
+
+    insertSectionStartBcastInits(getOperation());
   }
 };
 } // namespace
