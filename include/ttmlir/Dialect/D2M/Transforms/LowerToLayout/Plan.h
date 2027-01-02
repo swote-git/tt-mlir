@@ -99,9 +99,12 @@ using Step = std::variant<HostToDeviceStep, DeviceToHostStep, L1ToDRAMStep,
 using Plan = llvm::SmallVector<Step>;
 
 // Build a deterministic lowering plan from `src` to `tgt`. The plan describes
-// required layout changes but is not guaranteed minimal.
+// required layout changes but is not guaranteed minimal. With
+// `hostToL1ViaDRAM`, a host transfer to an L1 target goes to DRAM with the
+// target's grid first.
 Plan canonicalize(const PlanState &src, const PlanState &tgt,
-                  llvm::ArrayRef<int64_t> targetGridShape, MLIRContext *ctx);
+                  llvm::ArrayRef<int64_t> targetGridShape, MLIRContext *ctx,
+                  bool hostToL1ViaDRAM = false);
 
 // Simplify a lowering plan by applying cancellation and fusion rules until
 // fixpoint.

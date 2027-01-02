@@ -154,9 +154,10 @@ class D2MLowerToLayoutRewriter : public OpRewritePattern<ToLayoutOp> {
 
 public:
   D2MLowerToLayoutRewriter(MLIRContext *context,
-                           ArrayRef<int64_t> targetGridShape)
+                           ArrayRef<int64_t> targetGridShape,
+                           bool hostToL1ViaDRAM)
       : OpRewritePattern(context, PatternBenefit(1)),
-        targetGridShape(targetGridShape) {}
+        targetGridShape(targetGridShape), hostToL1ViaDRAM(hostToL1ViaDRAM) {}
 
   using OpRewritePattern<ToLayoutOp>::OpRewritePattern;
 
@@ -644,8 +645,8 @@ public:
     }
     PlanState src = extractPlanState(op.getInput());
     PlanState tgt = extractPlanState(op.getOutput());
-    Plan plan = minimize(
-        canonicalize(src, tgt, targetGridShape, rewriter.getContext()));
+    Plan plan = minimize(canonicalize(src, tgt, targetGridShape,
+                                      rewriter.getContext(), hostToL1ViaDRAM));
     if (plan.empty()) {
       rewriter.replaceOp(op, op.getInput());
       return success();
@@ -675,6 +676,7 @@ public:
 
 private:
   llvm::SmallVector<int64_t> targetGridShape;
+  bool hostToL1ViaDRAM = false;
 };
 } // namespace
 
@@ -698,7 +700,8 @@ public:
     // materialization decisions.
     llvm::SmallVector<int64_t> targetGridShape = getTargetGridShape();
 
-    patterns.add<D2MLowerToLayoutRewriter>(&getContext(), targetGridShape);
+    patterns.add<D2MLowerToLayoutRewriter>(&getContext(), targetGridShape,
+                                           hostToL1ViaDRAM);
     GreedyRewriteConfig config;
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
                                      config))) {

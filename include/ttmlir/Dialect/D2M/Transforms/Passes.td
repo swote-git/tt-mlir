@@ -557,7 +557,17 @@ def D2MLowerToLayout: Pass<"d2m-lower-to-layout", "::mlir::ModuleOp"> {
       d2m.yield %cb0 : (memref<1x3x!ttcore.tile<32x32, f32>, #l1_>)
     } : tensor<256x768xf32, #layout2>
     ```
+
+    With `host-to-l1-via-dram`, a host transfer to an L1 target lands in a
+    DRAM buffer with the target's grid and layout first, and a DRAM to L1
+    generic moves each shard to its core. This is for runtimes that can write
+    host data only to DRAM buffers.
   }];
+
+  list<Option> options = [
+      Option<"hostToL1ViaDRAM", "host-to-l1-via-dram", "bool", /*default=*/"false",
+             "Land host transfers to L1 in DRAM with the same grid first">,
+  ];
 }
 
 def D2MGenericApplyInterchange : Pass<"d2m-generic-apply-interchange", "::mlir::ModuleOp"> {

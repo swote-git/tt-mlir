@@ -327,15 +327,24 @@ void emitTilizedReshardDecomposition(
 } // namespace
 
 Plan canonicalize(const PlanState &src, const PlanState &tgt,
-                  ArrayRef<int64_t> targetGridShape, MLIRContext *ctx) {
+                  ArrayRef<int64_t> targetGridShape, MLIRContext *ctx,
+                  bool hostToL1ViaDRAM) {
   Plan plan;
   PlanState current = src;
 
   // SYSTEM → DEVICE: scalar-element transfer into the device's memory space.
+  // With `hostToL1ViaDRAM` an L1 target is reached through a DRAM buffer with
+  // the same grid; the DRAM → L1 rule below then moves each shard to its core.
   if (!current.hasLayout() && tgt.hasLayout()) {
     Type scalarElemType = getScalarType(current.type.getElementType());
     auto baseType = createDeviceType(ctx, current.type, *tgt.getLayout(),
                                      tgt.type, targetGridShape);
+    if (hostToL1ViaDRAM && tgt.isL1()) {
+      baseType = modifyDeviceType(
+          ctx, baseType,
+          mlir::cast<ttcore::MetalLayoutAttr>(baseType.getEncoding()),
+          targetGridShape, AffineMap(), ttcore::MemorySpace::DeviceDRAM);
+    }
     auto baseLayout =
         mlir::cast<ttcore::MetalLayoutAttr>(baseType.getEncoding());
     auto scalarType =
@@ -345,12 +354,14 @@ Plan canonicalize(const PlanState &src, const PlanState &tgt,
     updateStateFromOutput(current, output);
   }
 
-  // A view of a unit-grid DRAM tensor (e.g. a convolution's im2col window) is
-  // read through its remapping by whichever core owns each output shard.
-  // Staging it on its own unit grid would hold the whole view in one core's
-  // L1, so gather it straight into an L1 buffer with the target's layout and
-  // grid; the rules below tilize it and write it to a DRAM target.
-  if (current.hasLayout() && current.isDRAM() && current.remapping &&
+  // A unit-grid view (e.g. a convolution's im2col window) of a DRAM tensor or
+  // of an L1 tensor sharded over other cores is read through its remapping by
+  // whichever core owns each output shard. Staging it on its own unit grid
+  // would hold the whole view in one core's L1, so gather it straight into an
+  // L1 buffer with the target's layout and grid; the rules below tilize it
+  // and write it to a DRAM target.
+  if (current.hasLayout() && (current.isDRAM() || current.isL1()) &&
+      current.remapping &&
       ttmlir::utils::volume<int64_t>(current.getGridShape()) == 1 &&
       tgt.hasLayout() &&
       ttmlir::utils::volume<int64_t>(tgt.getGridShape()) > 1) {
@@ -359,7 +370,11 @@ Plan canonicalize(const PlanState &src, const PlanState &tgt,
         ttcore::MemorySpace::DeviceL1, llvm::to_vector(tgt.getGridShape()),
         current.type.getElementType());
     auto output = makeOutputSpec(l1Type, tgt.vgmForward, tgt.vgmInverse);
-    plan.push_back(DRAMToL1Step{output, AffineMap()});
+    if (current.isDRAM()) {
+      plan.push_back(DRAMToL1Step{output, AffineMap()});
+    } else {
+      plan.push_back(RebufferStep{output});
+    }
     updateStateFromOutput(current, output);
   }
 

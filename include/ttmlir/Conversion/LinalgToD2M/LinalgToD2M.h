@@ -22,7 +22,7 @@ namespace mlir::tt {
 // conversion lowers (see ConvertLinalgToD2M in Passes.td).
 void populateLinalgToD2MNormalizationPatterns(
     MLIRContext *ctx, RewritePatternSet &patterns,
-    ttcore::MemorySpace defaultInputMemSpace);
+    ttcore::MemorySpace defaultInputMemSpace, bool shardWindowInputs = false);
 
 void populateLinalgToD2MPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
                                  TypeConverter &typeConverter,

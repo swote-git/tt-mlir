@@ -92,6 +92,7 @@ void createD2MFrontendPipeline(OpPassManager &pm,
     linalgToD2MOptions.defaultOutputMemSpace = options.defaultOutputMemSpace;
     linalgToD2MOptions.enableMulticastInference =
         options.enableMulticastInference;
+    linalgToD2MOptions.shardWindowInputs = options.shardWindowInputs;
   }
   pm.addPass(tt::createConvertLinalgToD2MPass(linalgToD2MOptions));
   pm.addPass(ttir::createPredicateTypeAlignment());
@@ -133,7 +134,9 @@ void createD2MFrontendPipeline(OpPassManager &pm,
   pm.addPass(d2m::createD2MBuildTopkChain());
   pm.addPass(createCanonicalizerPassWithOptions(options));
   pm.addPass(d2m::createD2MOptimizeMasks());
-  pm.addPass(d2m::createD2MLowerToLayout());
+  d2m::D2MLowerToLayoutOptions lowerToLayoutOptions;
+  { lowerToLayoutOptions.hostToL1ViaDRAM = options.hostToL1ViaDRAM; }
+  pm.addPass(d2m::createD2MLowerToLayout(lowerToLayoutOptions));
   pm.addPass(d2m::createD2MMaterializeViewReturns());
 
   if (options.enableElementwiseFusion || options.enableEltwiseReductionFusion) {

@@ -145,7 +145,11 @@ def ConvertLinalgToD2M: Pass<"convert-linalg-to-d2m", "::mlir::ModuleOp"> {
     - rank-1 elementwise generics are computed on a 2-D view;
     - a 2-D convolution over a pre-padded HWC input with an HWCF filter becomes
       a matmul on an im2col d2m.view_layout of the row-major input, with the
-      filter collapsed to [KH * KW * Ci, Co].
+      filter collapsed to [KH * KW * Ci, Co]; a 2-D max pooling becomes an
+      elementwise max of window views. With `shard-window-inputs` the input
+      is laid out in L1 with its rows sharded over a [g, 1, 1] virtual grid,
+      so the cores gathering the views read from many L1 shards instead of
+      one DRAM bank.
 
     It then converts:
     - elementwise generics (arith/math body ops, truncf/extf as tile_typecast,
@@ -180,7 +184,8 @@ def ConvertLinalgToD2M: Pass<"convert-linalg-to-d2m", "::mlir::ModuleOp"> {
             clEnumValN(ttcore::MemorySpace::DeviceL1, "l1", "L1"),
             clEnumValN(ttcore::MemorySpace::DeviceDRAM, "dram", "DRAM")
           )}]>,
-      Option<"enableMulticastInference", "enable-multicast-inference", "bool", /*default=*/"true", "Enable automatic multicast inference for reduction operations">
+      Option<"enableMulticastInference", "enable-multicast-inference", "bool", /*default=*/"true", "Enable automatic multicast inference for reduction operations">,
+      Option<"shardWindowInputs", "shard-window-inputs", "bool", /*default=*/"false", "Lay the input of a convolution or pooling lowered to window views out in L1 with its rows sharded over the grid">
   ];
 }
 

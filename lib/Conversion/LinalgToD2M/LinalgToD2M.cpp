@@ -791,6 +791,92 @@ Value createRowMajorLayoutOp(PatternRewriter &rewriter, Location loc,
   return rewriter.create<d2m::ToLayoutOp>(loc, value, emptyOp).getResult(0);
 }
 
+// A row-major [H, W, C] layout in L1 with the rows sharded over a [g, 1, 1]
+// virtual grid, r rows per core, for the input of window views. The gathers
+// that read the views then pull from the L1 shards of many cores; on a unit
+// grid the whole input sits in one DRAM bank, whose bandwidth bounds every
+// gather.
+struct RowSharding {
+  int64_t rowsPerShard;
+  int64_t numShards;
+  SmallVector<int64_t> physicalGrid;
+  int64_t shardBytes;
+};
+
+// Per-core L1 budget for a row shard of a window-view input.
+constexpr int64_t kWindowInputShardBudgetBytes = 128 * 1024;
+
+// The fewest rows per core r, then the fewest cores g >= ceil(H / r) that
+// factor onto the worker grid; the rows are padded to g * r. std::nullopt if
+// the input is not rank 3 or a shard is over budget.
+std::optional<RowSharding> planRowSharding(RankedTensorType type,
+                                           ArrayRef<int64_t> workerGrid) {
+  if (type.getRank() != 3 || !type.hasStaticShape()) {
+    return std::nullopt;
+  }
+  int64_t rows = type.getDimSize(0);
+  int64_t maxCores = workerGrid[0] * workerGrid[1];
+  int64_t r = llvm::divideCeil(rows, maxCores);
+  int64_t elementBytes = type.getElementType().getIntOrFloatBitWidth() / 8;
+  int64_t shardBytes = r * llvm::alignTo(type.getDimSize(1), 32) *
+                       llvm::alignTo(type.getDimSize(2), 32) * elementBytes;
+  if (shardBytes > kWindowInputShardBudgetBytes) {
+    return std::nullopt;
+  }
+  for (int64_t g = llvm::divideCeil(rows, r); g <= maxCores; ++g) {
+    SmallVector<int64_t> physicalGrid =
+        d2m::utils::findLegalPhysicalGridForVolume(g, workerGrid);
+    if (!physicalGrid.empty()) {
+      return RowSharding{r, g, std::move(physicalGrid), shardBytes};
+    }
+  }
+  return std::nullopt;
+}
+
+Value createRowShardedLayoutOp(PatternRewriter &rewriter, Location loc,
+                               Value value, const RowSharding &sharding) {
+  MLIRContext *ctx = rewriter.getContext();
+  auto tensorType = mlir::cast<RankedTensorType>(value.getType());
+  auto emptyIntervalType =
+      RankedTensorType::get({0, 2}, IntegerType::get(ctx, 64));
+  auto emptyCollapseIntervals =
+      DenseIntElementsAttr::get(emptyIntervalType, ArrayRef<int64_t>{});
+  SmallVector<int64_t> alignments = {sharding.numShards * sharding.rowsPerShard,
+                                     32, 32};
+  auto layout = ttcore::MetalLayoutAttr::get(
+      ctx, tensorType.getShape(), ttcore::MemorySpace::DeviceL1,
+      ttcore::TensorMemoryLayout::Sharded, emptyCollapseIntervals, alignments);
+  SmallVector<int64_t> grid = {sharding.numShards, 1, 1};
+  auto emptyOp =
+      rewriter.create<d2m::EmptyOp>(loc, layout.getDeviceShape(grid, {}),
+                                    tensorType.getElementType(), layout);
+  auto [forwardMap, inverseMap] = ttmlir::d2m::utils::grids::createCoreVirtMaps(
+      ctx, grid, sharding.physicalGrid);
+  emptyOp.setVirtualGridInverseMappingAttr(AffineMapAttr::get(inverseMap));
+  emptyOp.setVirtualGridForwardMappingAttr(AffineMapAttr::get(forwardMap));
+  return rewriter.create<d2m::ToLayoutOp>(loc, value, emptyOp).getResult(0);
+}
+
+// The device map of a view with logical map `map` of a row-major input. On a
+// unit grid the grid coordinates are 0 and the shard coordinates are the
+// logical ones; with rows sharded r per core, logical row h is row h mod r of
+// grid row h floordiv r.
+AffineMap getWindowDeviceMap(PatternRewriter &rewriter, AffineMap map,
+                             int64_t rowsPerShard) {
+  AffineMap deviceMap =
+      d2m::utils::projectLogicalMapToUnitDeviceSpace(rewriter, map);
+  if (rowsPerShard == 0) {
+    return deviceMap;
+  }
+  unsigned rank = deviceMap.getNumResults() / 2;
+  SmallVector<AffineExpr> results(deviceMap.getResults());
+  AffineExpr row = results[rank];
+  results[0] = row.floorDiv(rowsPerShard);
+  results[rank] = row % rowsPerShard;
+  return AffineMap::get(deviceMap.getNumDims(), 0, results,
+                        rewriter.getContext());
+}
+
 // A 2-D convolution over a spatially pre-padded HWC input with an HWCF filter,
 //   out(oh, ow, co) += in(oh * sh + kh, ow * sw + kw, ci) * w(kh, kw, ci, co),
 // becomes a matmul on an im2col view of the input. With m = oh * OW + ow and
@@ -805,9 +891,10 @@ Value createRowMajorLayoutOp(PatternRewriter &rewriter, Location loc,
 struct ConvToWindowMatmulPattern : public OpRewritePattern<linalg::GenericOp> {
   // Runs before the reduction and contraction normalizations, which would
   // otherwise reshape the window generic first.
-  ConvToWindowMatmulPattern(MLIRContext *ctx, ttcore::MemorySpace memSpace)
+  ConvToWindowMatmulPattern(MLIRContext *ctx, ttcore::MemorySpace memSpace,
+                            bool shardInput)
       : OpRewritePattern<linalg::GenericOp>(ctx, /*benefit=*/2),
-        memSpace(memSpace) {}
+        memSpace(memSpace), shardInput(shardInput) {}
 
   LogicalResult matchAndRewrite(linalg::GenericOp op,
                                 PatternRewriter &rewriter) const override {
@@ -876,16 +963,22 @@ struct ConvToWindowMatmulPattern : public OpRewritePattern<linalg::GenericOp> {
     int64_t elementBytes = elementType.getIntOrFloatBitWidth() / 8;
 
     // D2M stages each core's shard of the im2col in L1 twice (gathered
-    // row-major, then tilized). A large im2col, like ResNet50's 7x7 stem
-    // (12544 x 1568), is split into groups of filter rows whose partial
-    // products are summed.
+    // row-major, then tilized), next to the input's row shard if the input is
+    // in L1. A large im2col, like ResNet50's 7x7 stem (12544 x 1568), is split
+    // into groups of filter rows whose partial products are summed.
     ArrayRef<int64_t> grid =
         ttcore::lookupDevice(op).getWorkerGrid().getShape();
+    std::optional<RowSharding> inputSharding;
+    if (shardInput) {
+      inputSharding = planRowSharding(inputType, grid);
+    }
+    int64_t im2colBudget = kIm2colShardBudgetBytes -
+                           (inputSharding ? inputSharding->shardBytes : 0);
     int64_t rowsPerGroup = filterH;
     while (rowsPerGroup > 1 &&
            estimateIm2colShardBytes(grid, m,
                                     rowsPerGroup * filterW * numChannels,
-                                    elementBytes) > kIm2colShardBudgetBytes) {
+                                    elementBytes) > im2colBudget) {
       --rowsPerGroup;
     }
     std::optional<APFloat> initValue = getFillConstant(init);
@@ -895,7 +988,10 @@ struct ConvToWindowMatmulPattern : public OpRewritePattern<linalg::GenericOp> {
     }
 
     Value rowMajorInput =
-        createRowMajorLayoutOp(rewriter, loc, input, memSpace);
+        inputSharding
+            ? createRowShardedLayoutOp(rewriter, loc, input, *inputSharding)
+            : createRowMajorLayoutOp(rewriter, loc, input, memSpace);
+    int64_t inputRowsPerShard = inputSharding ? inputSharding->rowsPerShard : 0;
     Value rowMajorFilter;
     Type accType = outputType.getElementType();
     auto accMType = RankedTensorType::get({m, outChannels}, accType);
@@ -919,7 +1015,7 @@ struct ConvToWindowMatmulPattern : public OpRewritePattern<linalg::GenericOp> {
            colK % numChannels},
           ctx);
       Value im2col = viewToHost(rewriter, loc, rowMajorInput, window, {m, kg},
-                                elementType);
+                                elementType, inputRowsPerShard);
 
       Value filterK, initM;
       if (rows == filterH) {
@@ -1008,15 +1104,19 @@ private:
   }
 
   // A d2m.view_layout of `rowMajor` with logical map `map` to the host tensor
-  // `shape`, as TTIRToD2M lowers a tensor manipulation.
+  // `shape`, as TTIRToD2M lowers a tensor manipulation. A view stays in the
+  // memory space of its source.
   Value viewToHost(PatternRewriter &rewriter, Location loc, Value rowMajor,
-                   AffineMap map, ArrayRef<int64_t> shape,
-                   Type elementType) const {
-    RankedTensorType viewType = getRowMajorDeviceType(
-        rewriter.getContext(), shape, elementType, memSpace);
+                   AffineMap map, ArrayRef<int64_t> shape, Type elementType,
+                   int64_t rowsPerShard = 0) const {
+    auto sourceLayout = mlir::cast<ttcore::MetalLayoutAttr>(
+        mlir::cast<RankedTensorType>(rowMajor.getType()).getEncoding());
+    RankedTensorType viewType =
+        getRowMajorDeviceType(rewriter.getContext(), shape, elementType,
+                              sourceLayout.getMemorySpace());
     Value view = rewriter.create<d2m::ViewLayoutOp>(
         loc, viewType, rowMajor,
-        d2m::utils::projectLogicalMapToUnitDeviceSpace(rewriter, map),
+        getWindowDeviceMap(rewriter, map, rowsPerShard),
         /*reinterpretLayout=*/false);
     auto empty =
         rewriter.create<d2m::EmptyOp>(loc, shape, elementType, Attribute());
@@ -1025,6 +1125,7 @@ private:
 
 public:
   ttcore::MemorySpace memSpace;
+  bool shardInput;
 };
 
 // A 2-D max pooling over a pre-padded HWC input,
@@ -1037,9 +1138,10 @@ public:
 struct MaxPoolToWindowMaxPattern : public OpRewritePattern<linalg::GenericOp> {
   // Runs before the reduction and contraction normalizations, which would
   // otherwise reshape the window generic first.
-  MaxPoolToWindowMaxPattern(MLIRContext *ctx, ttcore::MemorySpace memSpace)
+  MaxPoolToWindowMaxPattern(MLIRContext *ctx, ttcore::MemorySpace memSpace,
+                            bool shardInput)
       : OpRewritePattern<linalg::GenericOp>(ctx, /*benefit=*/2),
-        memSpace(memSpace) {}
+        memSpace(memSpace), shardInput(shardInput) {}
 
   LogicalResult matchAndRewrite(linalg::GenericOp op,
                                 PatternRewriter &rewriter) const override {
@@ -1114,10 +1216,19 @@ struct MaxPoolToWindowMaxPattern : public OpRewritePattern<linalg::GenericOp> {
 
     Location loc = op.getLoc();
     int64_t m = outH * outW;
+    std::optional<RowSharding> inputSharding;
+    if (shardInput) {
+      inputSharding = planRowSharding(
+          inputType, ttcore::lookupDevice(op).getWorkerGrid().getShape());
+    }
     Value rowMajorInput =
-        createRowMajorLayoutOp(rewriter, loc, input, memSpace);
-    RankedTensorType viewType =
-        getRowMajorDeviceType(ctx, {m, numChannels}, elementType, memSpace);
+        inputSharding
+            ? createRowShardedLayoutOp(rewriter, loc, input, *inputSharding)
+            : createRowMajorLayoutOp(rewriter, loc, input, memSpace);
+    int64_t inputRowsPerShard = inputSharding ? inputSharding->rowsPerShard : 0;
+    RankedTensorType viewType = getRowMajorDeviceType(
+        ctx, {m, numChannels}, elementType,
+        inputSharding ? ttcore::MemorySpace::DeviceL1 : memSpace);
     auto hostType = RankedTensorType::get({m, numChannels}, elementType);
     AffineExpr row = d(0), col = d(1);
     SmallVector<Value> windows;
@@ -1128,7 +1239,7 @@ struct MaxPoolToWindowMaxPattern : public OpRewritePattern<linalg::GenericOp> {
             ctx);
         Value view = rewriter.create<d2m::ViewLayoutOp>(
             loc, viewType, rowMajorInput,
-            d2m::utils::projectLogicalMapToUnitDeviceSpace(rewriter, window),
+            getWindowDeviceMap(rewriter, window, inputRowsPerShard),
             /*reinterpretLayout=*/false);
         auto empty = rewriter.create<d2m::EmptyOp>(loc, hostType.getShape(),
                                                    elementType, Attribute());
@@ -1159,6 +1270,7 @@ struct MaxPoolToWindowMaxPattern : public OpRewritePattern<linalg::GenericOp> {
   }
 
   ttcore::MemorySpace memSpace;
+  bool shardInput;
 };
 
 //===----------------------------------------------------------------------===//
@@ -2344,9 +2456,9 @@ public:
 
 void populateLinalgToD2MNormalizationPatterns(
     MLIRContext *ctx, RewritePatternSet &patterns,
-    ttcore::MemorySpace defaultInputMemSpace) {
+    ttcore::MemorySpace defaultInputMemSpace, bool shardWindowInputs) {
   patterns.add<ConvToWindowMatmulPattern, MaxPoolToWindowMaxPattern>(
-      ctx, defaultInputMemSpace);
+      ctx, defaultInputMemSpace, shardWindowInputs);
   patterns.add<DecomposeSoftmaxPattern, GeneralizeNamedOpPattern,
                CanonicalizeContractionLoopsPattern, SplitReductionMapPattern,
                KeepDimReductionPattern, SplitOutputPermutationPattern,
@@ -2405,8 +2517,8 @@ public:
 
     {
       RewritePatternSet patterns(ctx);
-      populateLinalgToD2MNormalizationPatterns(ctx, patterns,
-                                               defaultInputMemSpace);
+      populateLinalgToD2MNormalizationPatterns(
+          ctx, patterns, defaultInputMemSpace, shardWindowInputs);
       if (failed(applyPatternsGreedily(module, std::move(patterns)))) {
         module.emitError("linalg normalization for D2M did not converge");
         return signalPassFailure();
