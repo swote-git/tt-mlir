@@ -249,6 +249,21 @@ static size_t calculateCoalescingFactorWithFallback(
   bool shouldFallbackToSampling =
       analyticalChunkSize <= coalescingFactorSamplingFallbackThreshold;
 
+  // The analytical method bounds each map result separately, so it misses
+  // runs that carry from one result into the next, such as a convolution
+  // window over consecutive pixels of a channels-last row (C elements per
+  // result, KW * C contiguous). When it splits the innermost shard dim, refine
+  // it by sampling if that is affordable: sampling checks every run, so its
+  // factor is exact.
+  static constexpr int64_t maxRefiningSampleVolume = int64_t{1} << 24;
+  if (!shouldFallbackToSampling && !debugCoalescingInference &&
+      !shardShape.empty() &&
+      static_cast<int64_t>(coalescingFactor) < shardShape.back() &&
+      ttmlir::utils::volume<int64_t>(fullShape) <= maxRefiningSampleVolume) {
+    return ttmlir::utils::calculateCoalescingFactor(
+        memoryMap, fullShape, elemSizeBytes, gridShape.size());
+  }
+
   if (shouldFallbackToSampling || debugCoalescingInference) {
     if (shouldFallbackToSampling) {
       llvm::dbgs() << "Analytical coalescing factor below threshold, "
@@ -355,6 +370,43 @@ static Value generateDMAWithCoalescing(OpBuilder &builder, Location loc,
 
   auto [lbs, ubs, steps] = utils::getLoopBounds(builder, loc, iterShape);
   auto nullDmaTx = builder.create<NullTxOp>(loc, txType);
+
+  // The DMAs start at the flat indices that are multiples of CF. When CF
+  // covers whole innermost dims and then divides the next one, those are
+  // exactly the iterations of loops stepped by CF, so step them instead of
+  // testing every element (a row-major im2col gather otherwise loops over
+  // each of its elements on the data movement RISC).
+  {
+    SmallVector<int64_t> strideSteps(iterShape.size(), 1);
+    int64_t remaining = static_cast<int64_t>(coalescingFactor);
+    for (int64_t d = static_cast<int64_t>(iterShape.size()) - 1;
+         d >= 0 && remaining > 1; --d) {
+      if (remaining % iterShape[d] == 0) {
+        strideSteps[d] = iterShape[d];
+        remaining /= iterShape[d];
+      } else if (iterShape[d] % remaining == 0) {
+        strideSteps[d] = remaining;
+        remaining = 1;
+      } else {
+        break;
+      }
+    }
+    if (remaining == 1) {
+      SmallVector<Value> stridedSteps = llvm::map_to_vector(
+          strideSteps, [&](int64_t step) -> Value {
+            return builder.create<arith::ConstantOp>(
+                loc, builder.getIndexType(), builder.getIndexAttr(step));
+          });
+      scf::LoopNest loopNest = scf::buildLoopNest(
+          builder, loc, lbs, ubs, stridedSteps, ValueRange(nullDmaTx),
+          [&](OpBuilder &loopBuilder, Location innerLoc, ValueRange iters,
+              ValueRange) {
+            return SmallVector<Value>{
+                emitDMA(loopBuilder, innerLoc, iters, coalescingFactor)};
+          });
+      return loopNest.results.front();
+    }
+  }
 
   scf::LoopNest loopNest = scf::buildLoopNest(
       builder, loc, lbs, ubs, steps, ValueRange(nullDmaTx),
