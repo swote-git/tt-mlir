@@ -1490,8 +1490,26 @@ public:
 
       if (isScalarRhs) {
         // Handle scalar operand - need to use unary scalar ops
-        const auto dstIdx = adaptor.getLhs();
+        Value dstIdx = adaptor.getLhs();
         auto loc = op->getLoc();
+
+        // The unary scalar ops work in place. When DST allocation put the
+        // result in a different slot than the lhs (e.g. the lhs is a
+        // tile_bcast result that is not reused), copy the lhs into the result
+        // slot first, as the binary dest-reuse path does.
+        if (memref::StoreOp store = findDstStoreForValue(op.getResult())) {
+          Value resultIdx = store.getIndices().front();
+          if (resultIdx != dstIdx) {
+            ensureDominatesInsertionPoint(rewriter, resultIdx);
+            const auto dataFormat =
+                mlir::cast<ttcore::TileType>(op.getLhs().getType())
+                    .getDataType();
+            rewriter.create<ttkernel::CopyDestValuesInitOp>(loc);
+            rewriter.create<ttkernel::CopyDestValuesOp>(loc, dstIdx, resultIdx,
+                                                        dataFormat);
+            dstIdx = resultIdx;
+          }
+        }
 
         // Create the appropriate unary scalar op based on the D2M op type
         const bool isIntTile = llvm::isa<IntegerType>(
