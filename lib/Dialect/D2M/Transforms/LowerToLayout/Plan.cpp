@@ -345,6 +345,24 @@ Plan canonicalize(const PlanState &src, const PlanState &tgt,
     updateStateFromOutput(current, output);
   }
 
+  // A view of a unit-grid DRAM tensor (e.g. a convolution's im2col window) is
+  // read through its remapping by whichever core owns each output shard.
+  // Staging it on its own unit grid would hold the whole view in one core's
+  // L1, so gather it straight into an L1 buffer with the target's layout and
+  // grid; the rules below tilize it and write it to a DRAM target.
+  if (current.hasLayout() && current.isDRAM() && current.remapping &&
+      ttmlir::utils::volume<int64_t>(current.getGridShape()) == 1 &&
+      tgt.hasLayout() &&
+      ttmlir::utils::volume<int64_t>(tgt.getGridShape()) > 1) {
+    auto l1Type = modifyDeviceType(
+        ctx, tgt.type, *tgt.getLayout(), targetGridShape, AffineMap(),
+        ttcore::MemorySpace::DeviceL1, llvm::to_vector(tgt.getGridShape()),
+        current.type.getElementType());
+    auto output = makeOutputSpec(l1Type, tgt.vgmForward, tgt.vgmInverse);
+    plan.push_back(DRAMToL1Step{output, AffineMap()});
+    updateStateFromOutput(current, output);
+  }
+
   // DRAM → DRAM materialization: stage through an equivalent L1 buffer before
   // doing format/grid/VGM changes, then let the normal L1 → DRAM rule below
   // write into the final target buffer.

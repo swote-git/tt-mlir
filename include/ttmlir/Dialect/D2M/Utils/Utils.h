@@ -230,6 +230,14 @@ getNocElementAlignment(Operation *op, ttcore::MemorySpace memorySpace,
 int32_t getNocElementAlignmentL1(
     Operation *op, const std::variant<RankedTensorType, MemRefType> &type);
 
+// Projects `logicalMap` (view result logical indices -> input logical indices)
+// to the remapping of a d2m.view_layout between two uncollapsed unit-grid
+// layouts: result (grid..., shard...) -> input (grid..., shard...). Grid
+// indices are all zero; rank-1 logical tensors have a synthetic leading shard
+// row that is fixed to zero.
+AffineMap projectLogicalMapToUnitDeviceSpace(Builder &builder,
+                                             AffineMap logicalMap);
+
 } // namespace mlir::tt::d2m::utils
 
 #endif

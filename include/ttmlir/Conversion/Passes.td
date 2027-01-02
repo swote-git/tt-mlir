@@ -142,7 +142,10 @@ def ConvertLinalgToD2M: Pass<"convert-linalg-to-d2m", "::mlir::ModuleOp"> {
       0), transposing operands and inserting unit dims as needed;
     - an elementwise generic with a permuted output map is computed in loop
       order and transposed;
-    - rank-1 elementwise generics are computed on a 2-D view.
+    - rank-1 elementwise generics are computed on a 2-D view;
+    - a 2-D convolution over a pre-padded HWC input with an HWCF filter becomes
+      a matmul on an im2col d2m.view_layout of the row-major input, with the
+      filter collapsed to [KH * KW * Ci, Co].
 
     It then converts:
     - elementwise generics (arith/math body ops, truncf/extf as tile_typecast,

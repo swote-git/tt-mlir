@@ -1135,4 +1135,56 @@ Value materializeToLayout(RewriterBase &rewriter, Location loc, Value value,
   return rewriter.create<ToLayoutOp>(loc, value, empty).getResult(0);
 }
 
+static unsigned getUnitDevicePhysicalRank(unsigned logicalRank) {
+  return std::max(logicalRank, 2u);
+}
+
+AffineMap projectLogicalMapToUnitDeviceSpace(Builder &builder,
+                                             AffineMap logicalMap) {
+  unsigned outputLogicalRank = logicalMap.getNumDims();
+  unsigned inputLogicalRank = logicalMap.getNumResults();
+  unsigned outputPhysicalRank = getUnitDevicePhysicalRank(outputLogicalRank);
+  unsigned inputPhysicalRank = getUnitDevicePhysicalRank(inputLogicalRank);
+  unsigned outputSyntheticRank = outputPhysicalRank - outputLogicalRank;
+  unsigned inputSyntheticRank = inputPhysicalRank - inputLogicalRank;
+  unsigned outputDeviceRank = outputPhysicalRank * 2;
+  unsigned inputDeviceRank = inputPhysicalRank * 2;
+
+  // Compose the logical map with the unit-grid device shard coordinates.
+  // Rank-1 logical tensors have a synthetic leading physical row dimension,
+  // so logical dim 0 maps to shard dim 1 instead of shard dim 0.
+  SmallVector<AffineExpr> outputLogicalExprs;
+  outputLogicalExprs.reserve(outputLogicalRank);
+  for (unsigned i = 0; i < outputLogicalRank; ++i) {
+    outputLogicalExprs.push_back(
+        builder.getAffineDimExpr(outputPhysicalRank + outputSyntheticRank + i));
+  }
+  AffineMap outputDeviceToLogical = AffineMap::get(
+      outputDeviceRank, 0, outputLogicalExprs, builder.getContext());
+  AffineMap outputDeviceToInputLogical =
+      logicalMap.compose(outputDeviceToLogical);
+
+  SmallVector<AffineExpr> deviceExprs;
+  deviceExprs.reserve(inputDeviceRank);
+
+  // Grid coordinate mapping (first inputPhysicalRank results).
+  for (unsigned i = 0; i < inputPhysicalRank; ++i) {
+    // The indexing is all zeros on the unit grid.
+    deviceExprs.push_back(builder.getAffineConstantExpr(0));
+  }
+
+  // Shard coordinate mapping. Synthetic rank-1 row dims are fixed to zero;
+  // real logical dims come from the projected logical map.
+  for (unsigned i = 0; i < inputPhysicalRank; ++i) {
+    if (i < inputSyntheticRank) {
+      deviceExprs.push_back(builder.getAffineConstantExpr(0));
+      continue;
+    }
+    deviceExprs.push_back(
+        outputDeviceToInputLogical.getResult(i - inputSyntheticRank));
+  }
+
+  return AffineMap::get(outputDeviceRank, 0, deviceExprs, builder.getContext());
+}
+
 } // namespace mlir::tt::d2m::utils
