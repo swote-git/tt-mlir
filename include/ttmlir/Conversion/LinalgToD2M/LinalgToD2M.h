@@ -20,8 +20,9 @@ namespace mlir::tt {
 
 // Tensor-level rewrites that bring top-level linalg ops into the forms the
 // conversion lowers (see ConvertLinalgToD2M in Passes.td).
-void populateLinalgToD2MNormalizationPatterns(MLIRContext *ctx,
-                                              RewritePatternSet &patterns);
+void populateLinalgToD2MNormalizationPatterns(
+    MLIRContext *ctx, RewritePatternSet &patterns,
+    ttcore::MemorySpace defaultInputMemSpace, bool shardWindowInputs = false);
 
 void populateLinalgToD2MPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
                                  TypeConverter &typeConverter,

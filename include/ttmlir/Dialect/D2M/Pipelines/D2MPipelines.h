@@ -85,6 +85,19 @@ struct D2MPipelineOptions : public PassPipelineOptions<D2MPipelineOptions> {
           "after the reduction loop instead of once per reduction step."),
       llvm::cl::init(false)};
 
+  Option<bool> shardWindowInputs{
+      *this, "shard-window-inputs",
+      llvm::cl::desc(
+          "Lay the input of a convolution or pooling lowered to window views "
+          "out in L1 with its rows sharded over the grid."),
+      llvm::cl::init(false)};
+
+  Option<bool> hostToL1ViaDRAM{
+      *this, "host-to-l1-via-dram",
+      llvm::cl::desc("Land host transfers to L1 in DRAM with the same grid "
+                     "first, for runtimes that write host data only to DRAM."),
+      llvm::cl::init(false)};
+
   ListOption<int64_t> matmulInterchange{
       *this, "matmul-interchange",
       llvm::cl::desc(
